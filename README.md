@@ -41,6 +41,18 @@ Use cases:
 - Windows and macOS are not supported natively. Use a Linux virtual machine
   or WSL2 with an X server. Audio may not work there.
 
+## Wayland
+
+Wayland is not supported. These tools need X11 for window capture, screen
+capture, and the nested `Xephyr` screen. On a Wayland session only XWayland
+windows would be visible, and full desktop capture would not work.
+
+To use this project on a Wayland desktop, log out and choose an X11 session
+(for example "Xfce Session" or "GNOME on Xorg") at the login screen.
+
+Full Wayland support would need a rewrite of screen capture using PipeWire and
+the xdg-desktop-portal. That is a large change and is not done yet.
+
 ## Requirements
 
 Python 3.9 or newer. No Python packages are needed (standard library only).
