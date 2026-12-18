@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Print diagnostic information for the DLNA casting tools."""
+import os
+import shutil
+import socket
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+
+TOOLS = ["python3", "ffmpeg", "cvlc", "vlc", "Xephyr", "xfwm4", "tint2",
+         "xdotool", "wmctrl", "xdpyinfo"]
+
+
+def run(cmd):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+        out = (r.stdout or r.stderr).strip().splitlines()
+        return out[0] if out else ""
+    except Exception as e:
+        return f"error: {e}"
+
+
+print("DLNA tools diagnostics")
+print("======================")
+print("Python:", sys.version.split()[0])
+print("DISPLAY:", os.environ.get("DISPLAY", ""))
+print("DLNA_TV:", os.environ.get("DLNA_TV", ""))
+print()
+
+print("Tools:")
+for t in TOOLS:
+    p = shutil.which(t)
+    ver = ""
+    if p:
+        if t == "python3":
+            ver = sys.version.split()[0]
+        else:
+            ver = run([t, "--version"])
+    print(f"  {t}: {p or 'MISSING'} {ver}".rstrip())
+print()
+
+print("Files:")
+for name in ["dlna-cast", "dlna-screen", "dlna-virtual", "dlna-ui",
+             "vlc-cast", "vlc-castd", "cast_config.py"]:
+    p = os.path.join(HERE, name)
+    print(f"  {name}: {'ok' if os.path.exists(p) else 'MISSING'}")
+print()
+
+try:
+    import cast_config
+    cfg = cast_config.load() if hasattr(cast_config, "load") else None
+    print("Config file:", cast_config.CONFIG_PATH if hasattr(cast_config, "CONFIG_PATH") else "")
+    if cfg:
+        print("Config:", cfg)
+except Exception as e:
+    print("Config: error", e)
+print()
+
+# TV discovery
+print("TV discovery:")
+r = subprocess.run([os.path.join(HERE, "dlna-screen"), "--caps"],
+                   capture_output=True, text=True, timeout=15)
+if r.returncode == 0:
+    for line in r.stderr.splitlines():
+        print("  " + line)
+else:
+    print("  Not found")
+print()
+
+print("Recent logs:")
+for log in ["/tmp/dlna-screen-vlc.log", "/tmp/dlna-screen-audio.log",
+            "/tmp/dlna-virtual.log", "/tmp/vlc-cast.log"]:
+    if os.path.exists(log):
+        print(f"--- {log} ---")
+        try:
+            with open(log, "r", errors="replace") as f:
+                lines = f.readlines()
+            for line in lines[-20:]:
+                print(line.rstrip())
+        except Exception as e:
+            print("  error:", e)
+    else:
+        print(f"  {log}: not present")

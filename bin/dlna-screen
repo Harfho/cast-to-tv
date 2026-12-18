@@ -1,0 +1,1115 @@
+#!/usr/bin/env python3
+"""Share the Linux desktop, a window, or a region to the TV over DLNA.
+
+It captures with VLC, encodes live H.264/AAC in MPEG-TS, serves it over HTTP
+on the local network, and tells the TV's DLNA renderer to play the live URL.
+No root, no Wi-Fi Direct / Miracast, and no changes to NetworkManager.
+"""
+import argparse
+import html
+import http.client
+import importlib.machinery
+import importlib.util
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+try:
+    import cast_config
+except Exception:
+    cast_config = None
+import threading
+import time
+import ipaddress
+import concurrent.futures
+import urllib.parse
+import urllib.request
+
+DEFAULT_TV = os.environ.get("DLNA_TV", "")
+DLNA_FEATURES = "DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+VLC_LOG = "/tmp/dlna-screen-vlc.log"
+PID_FILE = "/tmp/dlna-screen.pid"
+WINDOW_LOG = "/tmp/dlna-screen-window.log"
+AUDIO_LOG = "/tmp/dlna-screen-audio.log"
+
+
+def fetch_text(url, timeout=3):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def describe(location):
+    """Return (friendly_name, base_url, {service_name: control_url})."""
+    xml = fetch_text(location)
+    name_m = re.search(r"<friendlyName>(.*?)</friendlyName>", xml, re.S)
+    name = html.unescape(name_m.group(1)).strip() if name_m else location
+    base = location.rsplit("/", 1)[0]
+    controls = {}
+    for block in re.findall(r"<service\b.*?</service>", xml, re.S):
+        st = re.search(r"<serviceType>(.*?)</serviceType>", block, re.S)
+        cu = re.search(r"<controlURL>(.*?)</controlURL>", block, re.S)
+        if not (st and cu):
+            continue
+        svc = html.unescape(st.group(1)).strip()
+        m = re.search(r":service:([^:]+):\d+$", svc)
+        if m:
+            controls[m.group(1)] = urllib.parse.urljoin(base + "/", html.unescape(cu.group(1)).strip())
+    return name, base, controls
+
+
+def _local_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+
+def _scan_subnet(ports, paths, timeout=0.25):
+    """Scan the local /24 for a DLNA renderer. Returns a URL or None."""
+    try:
+        net = ipaddress.ip_network(_local_ip() + "/24", strict=False)
+    except ValueError:
+        return None
+    hosts = [str(h) for h in net.hosts()]
+
+    def check(host):
+        for port in ports:
+            for path in paths:
+                url = "http://{}:{}{}".format(host, port, path)
+                try:
+                    r = urllib.request.urlopen(url, timeout=timeout)
+                    body = r.read(4096).decode("utf-8", "replace")
+                    if "AVTransport" in body or "MediaRenderer" in body:
+                        return url
+                except Exception:
+                    pass
+        return None
+
+    found = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=128) as ex:
+        for r in ex.map(check, hosts):
+            if r and r not in found:
+                found.append(r)
+    for loc in found:
+        try:
+            name, _base, controls = describe(loc)
+            if "AVTransport" in controls:
+                print("Found DLNA renderer: {} ({})".format(name, loc), file=sys.stderr)
+                return loc
+        except Exception:
+            pass
+    return None
+
+
+def discover_tv(timeout=2.0):
+    """Find a DLNA MediaRenderer on the local network. Returns its URL or None."""
+    # Honour an explicitly configured TV URL first.
+    if DEFAULT_TV:
+        try:
+            name, _base, controls = describe(DEFAULT_TV)
+            if "AVTransport" in controls:
+                print("Using DLNA renderer from DLNA_TV: {} ({})".format(name, DEFAULT_TV), file=sys.stderr)
+                return DEFAULT_TV
+        except Exception:
+            pass
+
+    # 1. SSDP multicast discovery.
+    candidates = []
+    try:
+        msearch = (
+            "M-SEARCH * HTTP/1.1\r\n"
+            "HOST: 239.255.255.250:1900\r\n"
+            'MAN: "ssdp:discover"\r\n'
+            "MX: 2\r\n"
+            "ST: ssdp:all\r\n\r\n"
+        ).encode()
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 4)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("", 0))
+        s.settimeout(0.4)
+        end = time.time() + timeout
+        last = 0.0
+        while time.time() < end:
+            if time.time() - last > 1.0:
+                try:
+                    s.sendto(msearch, ("239.255.255.250", 1900))
+                except OSError:
+                    pass
+                last = time.time()
+            try:
+                data, _addr = s.recvfrom(8192)
+            except socket.timeout:
+                continue
+            m = re.search(r"(?im)^location:\s*(\S+)", data.decode("utf-8", "replace"))
+            if m:
+                loc = m.group(1).strip()
+                if loc not in candidates:
+                    candidates.append(loc)
+        s.close()
+    except OSError:
+        pass
+
+    for loc in candidates:
+        try:
+            name, _base, controls = describe(loc)
+            if "AVTransport" in controls:
+                print("Found DLNA renderer: {} ({})".format(name, loc), file=sys.stderr)
+                return loc
+        except Exception:
+            pass
+
+    # 2. Fast subnet scan on port 2870 (common on many TVs).
+    loc = _scan_subnet([2870], ["/dmr.xml"])
+    if loc:
+        return loc
+
+    # 3. Broader subnet scan for other DLNA devices.
+    loc = _scan_subnet([80, 49152], ["/dmr.xml", "/rootDesc.xml"])
+    if loc:
+        return loc
+
+    return None
+
+def soap_call(controls, service, action, args, timeout=8, attempts=3):
+    url = controls.get(service)
+    if not url:
+        raise RuntimeError(f"TV description contains no {service} service")
+    u = urllib.parse.urlsplit(url)
+    argxml = "".join(f"<{k}>{html.escape(str(v))}</{k}>" for k, v in args.items())
+    body = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<s:Envelope s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" '
+        'xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">'
+        f'<s:Body><u:{action} xmlns:u="urn:schemas-upnp-org:service:{service}:1">'
+        f"{argxml}</u:{action}></s:Body></s:Envelope>"
+    ).encode()
+    headers = {
+        "Content-Type": 'text/xml; charset="utf-8"',
+        "SOAPACTION": f'"urn:schemas-upnp-org:service:{service}:1#{action}"',
+        "Connection": "close",
+    }
+    last_err = None
+    for _ in range(attempts):
+        conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
+        try:
+            conn.request("POST", u.path or "/", body, headers)
+            resp = conn.getresponse()
+            text = resp.read().decode("utf-8", "replace")
+            if resp.status == 200:
+                return text
+            last_err = RuntimeError(f"{action}: HTTP {resp.status} {resp.reason}: {text[:300]}")
+            if resp.status in (500, 503):
+                time.sleep(0.6)
+                continue
+            raise last_err
+        except (OSError, http.client.HTTPException) as e:
+            last_err = e
+            time.sleep(0.6)
+        finally:
+            conn.close()
+    raise RuntimeError(f"{action} failed after {attempts} attempts: {last_err}")
+
+
+def transport_state(controls):
+    try:
+        text = soap_call(controls, "AVTransport", "GetTransportInfo", {"InstanceID": 0}, timeout=2, attempts=1)
+    except Exception:
+        return None
+    m = re.search(r"<CurrentTransportState>(.*?)</CurrentTransportState>", text)
+    return m.group(1) if m else None
+
+
+def get_tv_caps(controls):
+    """Return a list of (mime, profile) for video the TV can receive."""
+    try:
+        text = soap_call(controls, "ConnectionManager", "GetProtocolInfo", {}, timeout=5, attempts=1)
+    except Exception:
+        return []
+    m = re.search(r"<Sink>(.*?)</Sink>", text, re.S)
+    if not m:
+        return []
+    caps = []
+    for part in m.group(1).split(","):
+        fields = part.split(":")
+        if len(fields) < 4:
+            continue
+        mime = fields[2].strip()
+        if not mime.startswith("video/"):
+            continue
+        pn = ""
+        for f in fields[3:]:
+            if f.startswith("DLNA.ORG_PN="):
+                pn = f.split("=", 1)[1]
+        caps.append((mime, pn))
+    # de-duplicate while keeping order
+    seen = set()
+    out = []
+    for c in caps:
+        if c not in seen:
+            seen.add(c)
+            out.append(c)
+    return out
+
+
+def local_ip_for(tv_host):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect((tv_host, 9))
+        return s.getsockname()[0]
+    except OSError:
+        return socket.gethostbyname(socket.gethostname())
+    finally:
+        s.close()
+
+
+def screen_size():
+    try:
+        out = subprocess.check_output(["xdotool", "getdisplaygeometry"], text=True, timeout=3)
+        w, h = out.split()
+        return int(w), int(h)
+    except Exception:
+        out = subprocess.check_output(["xrandr", "--current"], text=True, timeout=3)
+        m = re.search(r"current\s+(\d+)\s*x\s*(\d+)", out)
+        return int(m.group(1)), int(m.group(2))
+
+
+def choose_region(args):
+    sw, sh = screen_size()
+    if args.region:
+        parts = [int(p) for p in args.region.split(",")]
+        if len(parts) != 4:
+            raise SystemExit("--region needs X,Y,W,H (e.g. 0,0,1280,720)")
+        return clamp_region(*parts, sw=sw, sh=sh)
+    print(f"Sharing full screen: {sw}x{sh}", file=sys.stderr)
+    return 0, 0, sw, sh
+
+
+def clamp_region(x, y, w, h, sw, sh):
+    x = max(0, min(x, sw - 2))
+    y = max(0, min(y, sh - 2))
+    w = max(2, min(w, sw - x))
+    h = max(2, min(h, sh - y))
+    return x, y, w, h
+
+
+def output_size(w, h):
+    scale = min(1280.0 / w, 720.0 / h, 1.5)
+    ow = max(2, int(w * scale) // 2 * 2)
+    oh = max(2, int(h * scale) // 2 * 2)
+    return int(ow), int(oh)
+
+
+def pick_port(start):
+    for port in range(start, start + 30):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("0.0.0.0", port))
+            return port
+        except OSError:
+            continue
+        finally:
+            s.close()
+    raise SystemExit(f"No free TCP port in {start}-{start + 29}")
+
+
+def build_metadata(title, url, mime):
+    return (
+        '<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
+        'xmlns:dc="http://purl.org/dc/elements/1.1/" '
+        'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" '
+        'xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/">'
+        f'<item id="1" parentID="0" restricted="1"><dc:title>{html.escape(title)}</dc:title>'
+        '<upnp:class>object.item.videoItem</upnp:class>'
+        f'<res protocolInfo="http-get:*:{mime}:{DLNA_FEATURES}">{html.escape(url)}</res>'
+        "</item></DIDL-Lite>"
+    )
+
+
+def default_monitor_source():
+    try:
+        sink = subprocess.check_output(["pactl", "get-default-sink"], text=True, timeout=3).strip()
+    except Exception:
+        sink = ""
+    return f"pulse://{sink}.monitor" if sink else "pulse://"
+
+
+def load_cast_helpers():
+    here = os.path.dirname(os.path.realpath(__file__))
+    path = os.path.join(here, "dlna-cast")
+    if not os.path.exists(path):
+        raise SystemExit("Window sharing needs dlna-cast in the same folder.")
+    loader = importlib.machinery.SourceFileLoader("dlna_cast_helpers", path)
+    spec = importlib.util.spec_from_loader("dlna_cast_helpers", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class MonitorAudio:
+    """Records the default output monitor and feeds PCM to ffmpeg."""
+
+    def __init__(self, delay_ms=0):
+        self.stop_evt = threading.Event()
+        self.parec = None
+        self.reader = self.writer = None
+        self.buf = bytearray()
+        self.cond = threading.Condition()
+        self.afd = None
+        self.write_all = None
+        self.delay_ms = delay_ms
+
+    def begin(self, afd, logf, write_all):
+        self.afd = afd
+        self.write_all = write_all
+        try:
+            sink = subprocess.check_output(["pactl", "get-default-sink"],
+                                           text=True, timeout=3).strip()
+            if not sink:
+                raise RuntimeError("no default audio sink")
+            self.parec = subprocess.Popen(
+                ["parec", "-d", sink + ".monitor", "--format=s16le",
+                 "--rate=48000", "--channels=2", "--latency-msec=100", "--raw"],
+                stdout=subprocess.PIPE, stderr=logf,
+            )
+        except Exception as e:
+            print(f"Audio: could not capture system sound ({e}); continuing silent.",
+                  file=sys.stderr)
+            self.parec = None
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+        self.writer = threading.Thread(target=self._write, daemon=True)
+        self.writer.start()
+
+    def _read(self):
+        if not self.parec or not self.parec.stdout:
+            return
+        try:
+            fd = self.parec.stdout.fileno()
+        except Exception:
+            return
+        while not self.stop_evt.is_set():
+            try:
+                chunk = os.read(fd, 8192)
+            except OSError:
+                break
+            if not chunk:
+                break
+            with self.cond:
+                self.buf.extend(chunk)
+                if len(self.buf) > 192000:
+                    del self.buf[:len(self.buf) - 192000]
+                self.cond.notify_all()
+
+    def _write(self):
+        chunk_bytes = 3840
+        silence = bytes(chunk_bytes)
+        next_t = time.monotonic() + (self.delay_ms / 1000.0)
+        while not self.stop_evt.is_set():
+            data = None
+            with self.cond:
+                if self.buf:
+                    take = min(chunk_bytes, len(self.buf))
+                    data = bytes(self.buf[:take])
+                    del self.buf[:take]
+            if data is None:
+                out = silence
+            elif len(data) < chunk_bytes:
+                out = data + bytes(chunk_bytes - len(data))
+            else:
+                out = data
+            try:
+                self.write_all(self.afd, out, self.stop_evt)
+            except OSError:
+                break
+            next_t += chunk_bytes / 192000.0
+            delay = next_t - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            elif delay < -0.1:
+                next_t = time.monotonic()
+
+    def close(self):
+        self.stop_evt.set()
+        with self.cond:
+            self.cond.notify_all()
+        if self.parec and self.parec.poll() is None:
+            self.parec.terminate()
+            try:
+                self.parec.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                self.parec.kill()
+                self.parec.wait()
+        if self.parec and self.parec.stdout:
+            try:
+                self.parec.stdout.close()
+            except Exception:
+                pass
+
+
+def run_window_mode(args, controls, tv_host):
+    mod = load_cast_helpers()
+    try:
+        if args.window_id:
+            wid = args.window_id
+        elif args.window:
+            wid = mod.select_window_click("share")
+        else:
+            ids = mod.find_window_ids(args.window_title)
+            if not ids:
+                raise SystemExit(f"No visible window matches: {args.window_title}")
+            wid = ids[0]
+        title = mod.window_title(wid)
+        cap = mod.XWindowCapture(wid)
+    except mod.WindowUnavailable as e:
+        raise SystemExit(str(e))
+
+    src_w, src_h = cap.width, cap.height
+    ow, oh = output_size(src_w, src_h)
+    fps = max(5, min(args.fps, 30))
+    bitrate = max(300, args.bitrate)
+    port = pick_port(args.port)
+    print(f"Sharing window {wid}: {src_w}x{src_h} ({title})", file=sys.stderr)
+
+    hw = getattr(args, "hw", True)
+    ffmpeg = mod.find_ffmpeg(hw=hw)
+    if not ffmpeg:
+        cap.close()
+        raise SystemExit("ffmpeg not found.")
+    use_hw = hw and "h264_vaapi" in subprocess.run(
+        [ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=5
+    ).stdout
+    if hw and not use_hw:
+        print("Hardware H.264 encoder not available; using software.", file=sys.stderr)
+
+    tmpdir = tempfile.mkdtemp(prefix="dlna-screen-")
+    vfifo = os.path.join(tmpdir, "video.fifo")
+    afifo = os.path.join(tmpdir, "audio.fifo")
+    os.mkfifo(vfifo)
+    os.mkfifo(afifo)
+
+    vfd = afd = None
+    fflog = alog = None
+    proc = None
+    server = None
+    cap_thread = None
+    capture_stop = threading.Event()
+    encoder_busy = threading.Event()
+    capture_err = []
+    hidden = False
+    audio = None
+    use_audio = bool(args.audio)
+    cast_started = False
+    natural_end = False
+    seen_playing = False
+
+    def on_signal(_sig, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGHUP, on_signal)
+
+    try:
+        cmd = mod.build_window_ffmpeg_cmd(ffmpeg, src_w, src_h, ow, oh, fps,
+                                          bitrate, use_audio, vfifo, afifo, "128k",
+                                          hw=use_hw)
+
+        fflog = open(WINDOW_LOG, "w")
+        alog = open(AUDIO_LOG, "w")
+        vfd = os.open(vfifo, os.O_RDWR | os.O_NONBLOCK)
+        if use_audio:
+            afd = os.open(afifo, os.O_RDWR | os.O_NONBLOCK)
+            audio = MonitorAudio(delay_ms=getattr(args, "audio_delay", 0))
+            audio.begin(afd, alog, mod.write_all)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=fflog,
+                                stdin=subprocess.DEVNULL, start_new_session=True)
+        if cast_config is not None:
+            cast_config.write_pidfile(PID_FILE, [proc.pid])
+
+        live = mod.LiveStream(proc)
+        server = mod.make_live_server(live, port)
+        threading.Thread(target=lambda: server.serve_forever(poll_interval=0.2),
+                         daemon=True).start()
+
+        def on_resize(new_w, new_h):
+            nonlocal proc
+            encoder_busy.set()
+            try:
+                proc = mod.restart_encoder(proc, live, vfd, ffmpeg, new_w, new_h,
+                                           ow, oh, fps, bitrate, use_audio,
+                                           vfifo, afifo, "128k", fflog, hw=use_hw)
+                if cast_config is not None and proc is not None:
+                    cast_config.write_pidfile(PID_FILE, [proc.pid])
+            finally:
+                encoder_busy.clear()
+
+        if not args.show:
+            hidden = cap.hide()
+            if hidden:
+                print("Window hidden. Press Ctrl+C here to stop sharing (or restore it "
+                      "with: dlna-cast --unhide <title>).", file=sys.stderr)
+        cap_thread = threading.Thread(
+            target=mod.capture_window_loop,
+            args=(cap, vfd, fps, capture_stop, mod.write_all, capture_err,
+                  on_resize),
+            daemon=True,
+        )
+        cap_thread.start()
+
+        ready = False
+        end = time.time() + 12
+        while time.time() < end:
+            if capture_err or proc.poll() is not None:
+                break
+            if live.wait_bytes(188 * 12, timeout=0.5):
+                ready = True
+                break
+        if not ready or not live.starts_with_ts():
+            print("Could not start the live video stream.", file=sys.stderr)
+            if capture_err:
+                print(f"  {capture_err[0]}", file=sys.stderr)
+            try:
+                fflog.flush()
+                lines = open(WINDOW_LOG, "r", errors="replace").read().splitlines()
+                for ln in [ln for ln in lines if ln.strip()][-12:]:
+                    print("  ffmpeg:", ln, file=sys.stderr)
+            except OSError:
+                pass
+            return False
+
+        cur = transport_state(controls)
+        if cur in ("PLAYING", "PAUSED_PLAYBACK", "TRANSITIONING"):
+            try:
+                soap_call(controls, "AVTransport", "Stop", {"InstanceID": 0},
+                          timeout=5, attempts=2)
+            except Exception:
+                pass
+        url = f"http://{local_ip_for(tv_host)}:{port}/stream.ts"
+        meta = build_metadata(f"Window: {title}", url, "video/mpeg")
+        print(f"Streaming {src_w}x{src_h} -> {ow}x{oh} @ {fps} fps, {bitrate} kbps"
+              + (" with audio" if use_audio else ""), file=sys.stderr)
+        print(f"Live URL: {url}   (ffmpeg log: {WINDOW_LOG})", file=sys.stderr)
+        soap_call(controls, "AVTransport", "SetAVTransportURI",
+                  {"InstanceID": 0, "CurrentURI": url, "CurrentURIMetaData": meta}, timeout=10)
+        cast_started = True
+        soap_call(controls, "AVTransport", "Play", {"InstanceID": 0, "Speed": 1}, timeout=10)
+        print("Live stream sent. Press Ctrl+C here to stop sharing.", file=sys.stderr)
+
+        started = time.time()
+        stopped_polls = 0
+        while True:
+            if capture_err:
+                print(f"Capture stopped: {capture_err[0]}", file=sys.stderr)
+                break
+            if not encoder_busy.is_set() and proc.poll() is not None:
+                print("Video encoder stopped unexpectedly.", file=sys.stderr)
+                break
+            state = transport_state(controls)
+            now = time.time()
+            if state == "PLAYING":
+                if not seen_playing:
+                    print("TV is PLAYING the live window stream.", file=sys.stderr)
+                seen_playing = True
+                stopped_polls = 0
+            elif seen_playing and state in ("STOPPED", "NO_MEDIA_PRESENT"):
+                stopped_polls += 1
+                if stopped_polls >= 2:
+                    print("TV stopped playback.", file=sys.stderr)
+                    natural_end = True
+                    break
+            elif not seen_playing and now - started > 20 and state in ("STOPPED", "NO_MEDIA_PRESENT", None):
+                print(f"TV did not start the stream (state={state}).", file=sys.stderr)
+                break
+            if now - started > 6 * 3600:
+                print("Stopping after 6 hour limit.", file=sys.stderr)
+                break
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print("\nStopping...", file=sys.stderr)
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+    finally:
+        capture_stop.set()
+        if hidden:
+            cap.unhide()
+            hidden = False
+            print("Window restored.", file=sys.stderr)
+        if cast_started and not natural_end:
+            try:
+                soap_call(controls, "AVTransport", "Stop", {"InstanceID": 0},
+                          timeout=5, attempts=2)
+                print("TV playback stopped.", file=sys.stderr)
+            except Exception as e:
+                print(f"Could not stop TV: {e}", file=sys.stderr)
+        if proc and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
+        if cast_config is not None:
+            cast_config.remove_pidfile(PID_FILE)
+        if cap_thread:
+            cap_thread.join(timeout=1)
+        if audio:
+            audio.close()
+        for fd in (vfd, afd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        if server:
+            try:
+                server.shutdown()
+                server.server_close()
+            except Exception:
+                pass
+        if fflog:
+            fflog.close()
+        if alog:
+            alog.close()
+        cap.close()
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def run_screen_mode_hw(args, controls, tv_host, x, y, w, h, ow, oh, fps, bitrate, port, ffmpeg):
+    qp = max(18, min(35, 40 - bitrate // 300))
+    mod = load_cast_helpers()
+    sink = ""
+    if args.audio:
+        try:
+            sink = subprocess.check_output(["pactl", "get-default-sink"],
+                                           text=True, timeout=3).strip()
+        except Exception:
+            sink = ""
+    env_display = os.environ.get("DISPLAY", ":0").split(".")[0]
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin"]
+    if args.low_latency:
+        cmd += ["-fflags", "nobuffer", "-flags", "low_delay"]
+    cmd += ["-f", "x11grab", "-draw_mouse", "0", "-r", str(fps),
+            "-s", f"{w}x{h}", "-i", f"{env_display}+{x},{y}"]
+    if args.audio:
+        if args.audio_delay:
+            cmd += ["-itsoffset", f"{args.audio_delay / 1000.0:.3f}"]
+        if sink:
+            cmd += ["-f", "pulse", "-i", f"{sink}.monitor"]
+        else:
+            cmd += ["-f", "pulse", "-i", "default"]
+    cmd += ["-vaapi_device", "/dev/dri/renderD128",
+            "-vf", f"scale={ow}:{oh}:flags=fast_bilinear,format=nv12,hwupload",
+            "-c:v", "h264_vaapi", "-qp", str(qp), "-bf", "0", "-g", str(fps)]
+    if args.audio:
+        cmd += ["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"]
+    cmd += ["-f", "mpegts", "-flush_packets", "1", "pipe:1"]
+
+    url = f"http://{local_ip_for(tv_host)}:{port}/stream.ts"
+    print(f"Streaming {w}x{h}+{x}+{y} -> {ow}x{oh} @ {fps} fps (hardware)"
+          + (" with audio" if args.audio else ""), file=sys.stderr)
+    print(f"Live URL: {url}   (ffmpeg hardware mode)", file=sys.stderr)
+
+    logf = open(VLC_LOG, "w")
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=logf,
+                            stdin=subprocess.DEVNULL, start_new_session=True)
+    if cast_config is not None:
+        cast_config.write_pidfile(PID_FILE, [proc.pid])
+
+    def on_signal(_sig, _frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGHUP, on_signal)
+
+    live = mod.LiveStream(proc)
+    server = mod.make_live_server(live, port)
+    threading.Thread(target=lambda: server.serve_forever(poll_interval=0.2),
+                     daemon=True).start()
+
+    try:
+        ready = False
+        end = time.time() + 12
+        while time.time() < end:
+            if proc.poll() is not None:
+                break
+            if live.wait_bytes(188 * 12, timeout=0.5):
+                ready = True
+                break
+        if not ready or not live.starts_with_ts():
+            print("Hardware encoder failed to start the stream.", file=sys.stderr)
+            try:
+                logf.flush()
+                lines = open(VLC_LOG, "r", errors="replace").read().splitlines()
+                for ln in [ln for ln in lines if ln.strip()][-12:]:
+                    print("  ffmpeg:", ln, file=sys.stderr)
+            except OSError:
+                pass
+            return False
+
+        cur = transport_state(controls)
+        if cur in ("PLAYING", "PAUSED_PLAYBACK", "TRANSITIONING"):
+            try:
+                soap_call(controls, "AVTransport", "Stop", {"InstanceID": 0},
+                          timeout=5, attempts=2)
+            except Exception:
+                pass
+        meta = build_metadata("Linux screen share", url, "video/mpeg")
+        soap_call(controls, "AVTransport", "SetAVTransportURI",
+                  {"InstanceID": 0, "CurrentURI": url,
+                   "CurrentURIMetaData": meta}, timeout=10)
+        soap_call(controls, "AVTransport", "Play", {"InstanceID": 0, "Speed": 1},
+                  timeout=10)
+        print("Live stream sent. Press Ctrl+C here to stop sharing.", file=sys.stderr)
+
+        while True:
+            if proc.poll() is not None:
+                print("Video encoder stopped unexpectedly.", file=sys.stderr)
+                break
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print("\nStopping...", file=sys.stderr)
+    finally:
+        try:
+            server.shutdown()
+        except Exception:
+            pass
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        if cast_config is not None:
+            cast_config.remove_pidfile(PID_FILE)
+        try:
+            logf.close()
+        except Exception:
+            pass
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Share your screen or one window to the TV over DLNA (live stream)."
+    )
+    ap.add_argument("--window", action="store_true", help="click a window to share it")
+    ap.add_argument("--window-id", type=int, metavar="ID", help="share the window with this X11 id")
+    ap.add_argument("--window-title", metavar="REGEX", help="share a visible window matching this title")
+    ap.add_argument("--region", metavar="X,Y,W,H", help="share a screen region (default: whole screen)")
+    ap.add_argument("--show", action="store_true",
+                    help="window mode: keep the window visible (default: hide it while sharing)")
+    ap.add_argument("--audio", action="store_true", help="also capture the default system audio output")
+    ap.add_argument("--audio-delay", type=int, default=0, metavar="MS",
+                    help="delay audio by MS milliseconds (default: 0)")
+    ap.add_argument("--low-latency", action="store_true",
+                    help="reduce buffering for lower latency")
+    ap.add_argument("--fps", type=int, default=30, help="capture frame rate (default: 30)")
+    ap.add_argument("--bitrate", type=int, default=4500, help="video bitrate in kbps (default: 4500)")
+    ap.add_argument("--auto-quality", action="store_true",
+                    help="pick bitrate from output size")
+    ap.add_argument("--hw", dest="hw", action="store_true", default=True,
+                    help="use hardware H.264 encoding when available (default)")
+    ap.add_argument("--no-hw", dest="hw", action="store_false",
+                    help="force software H.264 encoding")
+    ap.add_argument("--caps", action="store_true", help="print TV capabilities and exit")
+    ap.add_argument("--follow", action="store_true",
+                    help="window mode: re-attach if the window closes")
+    ap.add_argument("--profile", metavar="NAME", help="load settings from a named profile")
+    ap.add_argument("--save-profile", metavar="NAME", help="save current settings as a named profile")
+    ap.add_argument("--list-profiles", action="store_true", help="list saved profiles and exit")
+    ap.add_argument("--port", type=int, default=8080, help="HTTP port to start trying (default: 8080)")
+    ap.add_argument("--tv", default="", help="TV description URL (auto-discovered by default)")
+    ap.add_argument("--stop", action="store_true", help="stop TV playback and exit")
+    args = ap.parse_args()
+
+    if args.list_profiles:
+        names = cast_config.list_profiles() if cast_config else []
+        print("Profiles:", file=sys.stderr)
+        for n in names:
+            print("  " + n, file=sys.stderr)
+        return
+
+    if args.profile and cast_config:
+        prof = cast_config.get_profile(args.profile)
+        if not prof:
+            raise SystemExit(f"Profile not found: {args.profile}")
+        defaults = {
+            "tv": "", "fps": 30, "bitrate": 4500, "audio": False,
+            "audio_delay": 0, "low_latency": False, "auto_quality": False,
+            "hw": True,
+        }
+        for k, v in prof.items():
+            if hasattr(args, k) and getattr(args, k) == defaults.get(k, getattr(args, k)):
+                setattr(args, k, v)
+        if prof.get("tv"):
+            args.tv = prof["tv"]
+
+    if args.save_profile and cast_config:
+        data = {
+            "tv": args.tv,
+            "fps": args.fps,
+            "bitrate": args.bitrate,
+            "audio": args.audio,
+            "audio_delay": args.audio_delay,
+            "low_latency": args.low_latency,
+            "auto_quality": args.auto_quality,
+            "hw": getattr(args, "hw", True),
+        }
+        cast_config.set_profile(args.save_profile, data)
+        print(f"Saved profile: {args.save_profile}", file=sys.stderr)
+        return
+
+    if cast_config is not None:
+        cast_config.cleanup_stale_pid(PID_FILE)
+
+    location = args.tv or discover_tv()
+    if not location:
+        raise SystemExit("TV not found. Set DLNA_TV or pass --tv <url>.")
+    name, _base, controls = describe(location)
+    if args.caps:
+        caps = get_tv_caps(controls)
+        print(f"TV: {name}", file=sys.stderr)
+        print("Supported video formats:", file=sys.stderr)
+        for mime, pn in caps:
+            print(f"  {mime}  {pn}", file=sys.stderr)
+        return
+    tv_host = urllib.parse.urlsplit(location).hostname
+    print(f"TV: {name}", file=sys.stderr)
+    if args.auto_quality:
+        caps = get_tv_caps(controls)
+        if caps:
+            print("TV video formats:", file=sys.stderr)
+            for mime, pn in caps:
+                print(f"  {mime}  {pn}", file=sys.stderr)
+
+    if args.stop:
+        soap_call(controls, "AVTransport", "Stop", {"InstanceID": 0})
+        print("TV playback stopped.", file=sys.stderr)
+        return
+
+    if (args.window or args.window_id or args.window_title) and not args.region:
+        if args.follow and args.window_title:
+            mod = load_cast_helpers()
+            try:
+                while True:
+                    try:
+                        run_window_mode(args, controls, tv_host)
+                    except SystemExit as e:
+                        if str(e):
+                            print(str(e), file=sys.stderr)
+                    print("Waiting for a matching window to follow... (Ctrl+C to stop)",
+                          file=sys.stderr)
+                    while True:
+                        time.sleep(2)
+                        try:
+                            if mod.find_window_ids(args.window_title):
+                                break
+                        except Exception:
+                            break
+            except KeyboardInterrupt:
+                print("\nStopping...", file=sys.stderr)
+                return
+        else:
+            result = run_window_mode(args, controls, tv_host)
+            if result is False and getattr(args, "hw", True):
+                print("Falling back to software encoding.", file=sys.stderr)
+                args.hw = False
+                run_window_mode(args, controls, tv_host)
+        return
+
+    x, y, w, h = choose_region(args)
+    ow, oh = output_size(w, h)
+    fps = max(5, min(args.fps, 30))
+    if args.auto_quality:
+        if ow >= 1920 or oh >= 1080:
+            bitrate = 6000
+        elif ow >= 1280 or oh >= 720:
+            bitrate = 4000
+        else:
+            bitrate = 2500
+    else:
+        bitrate = max(300, args.bitrate)
+    port = pick_port(args.port)
+
+    mod = load_cast_helpers()
+    hw_requested = getattr(args, "hw", True)
+    hw_ffmpeg = mod.find_ffmpeg(hw=True) if hw_requested else None
+    use_hw = bool(hw_ffmpeg) and "h264_vaapi" in subprocess.run(
+        [hw_ffmpeg or "ffmpeg", "-hide_banner", "-encoders"],
+        capture_output=True, text=True, timeout=5,
+    ).stdout
+    if hw_requested and not use_hw:
+        print("Hardware H.264 encoder not available; using software.", file=sys.stderr)
+
+    if use_hw:
+        result = run_screen_mode_hw(args, controls, tv_host, x, y, w, h, ow, oh, fps, bitrate, port, hw_ffmpeg)
+        if result is not False:
+            return
+        print("Falling back to software encoding.", file=sys.stderr)
+        args.hw = False
+        hw = False
+        use_hw = False
+
+    transcode = (
+        f"#transcode{{vcodec=h264,vb={bitrate},width={ow},height={oh},"
+        f"venc=x264{{preset=ultrafast,tune=zerolatency,keyint={fps},bframes=0}},"
+        + ("acodec=aac,ab=128,channels=2" if args.audio else "acodec=none")
+        + f"}}:std{{access=http,mux=ts,dst=0.0.0.0:{port}/stream.ts}}"
+    )
+    cmd = [
+        "cvlc", "--no-video-title-show",
+        "screen://",
+        f"--screen-fps={fps}",
+        f"--screen-left={x}", f"--screen-top={y}",
+        f"--screen-width={w}", f"--screen-height={h}",
+    ]
+    if args.audio:
+        cmd += ["--input-slave", default_monitor_source()]
+        if args.audio_delay:
+            cmd += [f"--audio-desync={args.audio_delay}"]
+    if args.low_latency:
+        cmd += ["--network-caching=300", "--live-caching=300", "--clock-jitter=0"]
+    cmd += ["--sout", transcode, "--sout-keep"]
+
+    url = f"http://{local_ip_for(tv_host)}:{port}/stream.ts"
+    print(f"Streaming {w}x{h}+{x}+{y} -> {ow}x{oh} @ {fps} fps, {bitrate} kbps"
+          + (" with audio" if args.audio else ""), file=sys.stderr)
+    print(f"Live URL: {url}   (VLC log: {VLC_LOG})", file=sys.stderr)
+
+    logf = open(VLC_LOG, "w")
+    proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
+    if cast_config is not None:
+        cast_config.write_pidfile(PID_FILE, [proc.pid])
+    cast_started = False
+    natural_end = False
+    seen_playing = False
+
+    def show_vlc_log():
+        try:
+            logf.flush()
+            lines = open(VLC_LOG, "r", errors="replace").read().splitlines()
+            for line in [ln for ln in lines if ln.strip()][-12:]:
+                print("  vlc:", line, file=sys.stderr)
+        except OSError:
+            pass
+
+    def stop_tv():
+        try:
+            soap_call(controls, "AVTransport", "Stop", {"InstanceID": 0}, timeout=5, attempts=2)
+            print("TV playback stopped.", file=sys.stderr)
+        except Exception as e:
+            print(f"Could not stop TV: {e}", file=sys.stderr)
+
+    def on_signal(_sig, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGHUP, on_signal)
+
+    try:
+        # Wait for VLC's HTTP listener.
+        deadline = time.time() + 8
+        ready = False
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                break
+            s = socket.socket()
+            s.settimeout(0.2)
+            try:
+                if s.connect_ex(("127.0.0.1", port)) == 0:
+                    ready = True
+                    break
+            finally:
+                s.close()
+            time.sleep(0.1)
+        if not ready:
+            print("VLC failed to start the HTTP stream.", file=sys.stderr)
+            show_vlc_log()
+            return
+
+        cur = transport_state(controls)
+        if cur in ("PLAYING", "PAUSED_PLAYBACK", "TRANSITIONING"):
+            try:
+                soap_call(controls, "AVTransport", "Stop", {"InstanceID": 0}, timeout=5, attempts=2)
+            except Exception:
+                pass
+        meta = build_metadata("Linux screen share", url, "video/mpeg")
+        soap_call(controls, "AVTransport", "SetAVTransportURI",
+                  {"InstanceID": 0, "CurrentURI": url, "CurrentURIMetaData": meta}, timeout=10)
+        cast_started = True
+        soap_call(controls, "AVTransport", "Play", {"InstanceID": 0, "Speed": 1}, timeout=10)
+        print("Live stream sent. Press Ctrl+C here to stop sharing.", file=sys.stderr)
+
+        started = time.time()
+        stopped_polls = 0
+        while True:
+            if proc.poll() is not None:
+                print("VLC stopped unexpectedly.", file=sys.stderr)
+                show_vlc_log()
+                break
+            state = transport_state(controls)
+            now = time.time()
+            if state == "PLAYING":
+                if not seen_playing:
+                    print("TV is PLAYING the live screen stream.", file=sys.stderr)
+                seen_playing = True
+                stopped_polls = 0
+            elif seen_playing and state in ("STOPPED", "NO_MEDIA_PRESENT"):
+                stopped_polls += 1
+                if stopped_polls >= 2:
+                    print("TV stopped playback.", file=sys.stderr)
+                    natural_end = True
+                    break
+            elif not seen_playing and now - started > 20 and state in ("STOPPED", "NO_MEDIA_PRESENT", None):
+                print(f"TV did not start the stream (state={state}).", file=sys.stderr)
+                break
+            if now - started > 6 * 3600:
+                print("Stopping after 6 hour limit.", file=sys.stderr)
+                break
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print("\nStopping...", file=sys.stderr)
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+    finally:
+        if cast_started and not natural_end:
+            stop_tv()
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    proc.kill()
+                proc.wait()
+        if cast_config is not None:
+            cast_config.remove_pidfile(PID_FILE)
+        logf.close()
+
+
+if __name__ == "__main__":
+    main()

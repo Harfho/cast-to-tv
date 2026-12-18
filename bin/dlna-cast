@@ -1,0 +1,1694 @@
+#!/usr/bin/env python3
+"""Cast a local audio/video file to the TV over DLNA (UPnP AVTransport).
+
+The TV pulls the file directly from this laptop over the regular Wi-Fi/LAN.
+Requires no root and does not touch Wi-Fi Direct / Miracast.
+"""
+import argparse
+import ctypes
+import ctypes.util
+import html
+import http.client
+import http.server
+import mimetypes
+import os
+import re
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import ipaddress
+import concurrent.futures
+import urllib.parse
+import urllib.request
+import sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+try:
+    import cast_config
+except Exception:
+    cast_config = None
+
+DEFAULT_TV = os.environ.get("DLNA_TV", "")
+DLNA_FEATURES = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+LIVE_FEATURES = "DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+CHUNK = 256 * 1024
+FFMPEG_LOG = "/tmp/dlna-cast-window.log"
+PID_FILE = "/tmp/dlna-cast.pid"
+AUDIO_LOG = "/tmp/dlna-cast-audio.log"
+
+
+def fetch_text(url, timeout=3):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def describe(location):
+    """Return (friendly_name, base_url, {service_name: control_url})."""
+    xml = fetch_text(location)
+    name_m = re.search(r"<friendlyName>(.*?)</friendlyName>", xml, re.S)
+    name = html.unescape(name_m.group(1)).strip() if name_m else location
+    base = location.rsplit("/", 1)[0]
+    controls = {}
+    for block in re.findall(r"<service\b.*?</service>", xml, re.S):
+        st = re.search(r"<serviceType>(.*?)</serviceType>", block, re.S)
+        cu = re.search(r"<controlURL>(.*?)</controlURL>", block, re.S)
+        if not (st and cu):
+            continue
+        svc = html.unescape(st.group(1)).strip()
+        m = re.search(r":service:([^:]+):\d+$", svc)
+        if m:
+            controls[m.group(1)] = urllib.parse.urljoin(base + "/", html.unescape(cu.group(1)).strip())
+    return name, base, controls
+
+
+def _local_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+
+def _scan_subnet(ports, paths, timeout=0.25):
+    """Scan the local /24 for a DLNA renderer. Returns a URL or None."""
+    try:
+        net = ipaddress.ip_network(_local_ip() + "/24", strict=False)
+    except ValueError:
+        return None
+    hosts = [str(h) for h in net.hosts()]
+
+    def check(host):
+        for port in ports:
+            for path in paths:
+                url = "http://{}:{}{}".format(host, port, path)
+                try:
+                    r = urllib.request.urlopen(url, timeout=timeout)
+                    body = r.read(4096).decode("utf-8", "replace")
+                    if "AVTransport" in body or "MediaRenderer" in body:
+                        return url
+                except Exception:
+                    pass
+        return None
+
+    found = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=128) as ex:
+        for r in ex.map(check, hosts):
+            if r and r not in found:
+                found.append(r)
+    for loc in found:
+        try:
+            name, _base, controls = describe(loc)
+            if "AVTransport" in controls:
+                print("Found DLNA renderer: {} ({})".format(name, loc), file=sys.stderr)
+                return loc
+        except Exception:
+            pass
+    return None
+
+
+def discover_tv(timeout=2.0):
+    """Find a DLNA MediaRenderer on the local network. Returns its URL or None."""
+    # Honour an explicitly configured TV URL first.
+    if DEFAULT_TV:
+        try:
+            name, _base, controls = describe(DEFAULT_TV)
+            if "AVTransport" in controls:
+                print("Using DLNA renderer from DLNA_TV: {} ({})".format(name, DEFAULT_TV), file=sys.stderr)
+                return DEFAULT_TV
+        except Exception:
+            pass
+
+    # 1. SSDP multicast discovery.
+    candidates = []
+    try:
+        msearch = (
+            "M-SEARCH * HTTP/1.1\r\n"
+            "HOST: 239.255.255.250:1900\r\n"
+            'MAN: "ssdp:discover"\r\n'
+            "MX: 2\r\n"
+            "ST: ssdp:all\r\n\r\n"
+        ).encode()
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 4)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("", 0))
+        s.settimeout(0.4)
+        end = time.time() + timeout
+        last = 0.0
+        while time.time() < end:
+            if time.time() - last > 1.0:
+                try:
+                    s.sendto(msearch, ("239.255.255.250", 1900))
+                except OSError:
+                    pass
+                last = time.time()
+            try:
+                data, _addr = s.recvfrom(8192)
+            except socket.timeout:
+                continue
+            m = re.search(r"(?im)^location:\s*(\S+)", data.decode("utf-8", "replace"))
+            if m:
+                loc = m.group(1).strip()
+                if loc not in candidates:
+                    candidates.append(loc)
+        s.close()
+    except OSError:
+        pass
+
+    for loc in candidates:
+        try:
+            name, _base, controls = describe(loc)
+            if "AVTransport" in controls:
+                print("Found DLNA renderer: {} ({})".format(name, loc), file=sys.stderr)
+                return loc
+        except Exception:
+            pass
+
+    # 2. Fast subnet scan on port 2870 (common on many TVs).
+    loc = _scan_subnet([2870], ["/dmr.xml"])
+    if loc:
+        return loc
+
+    # 3. Broader subnet scan for other DLNA devices.
+    loc = _scan_subnet([80, 49152], ["/dmr.xml", "/rootDesc.xml"])
+    if loc:
+        return loc
+
+    return None
+
+def soap_call(controls, service, action, args, timeout=8, attempts=3):
+    url = controls.get(service)
+    if not url:
+        raise RuntimeError(f"TV description contains no {service} service")
+    u = urllib.parse.urlsplit(url)
+    argxml = "".join(f"<{k}>{html.escape(str(v))}</{k}>" for k, v in args.items())
+    body = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<s:Envelope s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" '
+        'xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">'
+        f'<s:Body><u:{action} xmlns:u="urn:schemas-upnp-org:service:{service}:1">'
+        f"{argxml}</u:{action}></s:Body></s:Envelope>"
+    ).encode()
+    headers = {
+        "Content-Type": 'text/xml; charset="utf-8"',
+        "SOAPACTION": f'"urn:schemas-upnp-org:service:{service}:1#{action}"',
+        "Connection": "close",
+    }
+    last_err = None
+    for attempt in range(attempts):
+        conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
+        try:
+            conn.request("POST", u.path or "/", body, headers)
+            resp = conn.getresponse()
+            text = resp.read().decode("utf-8", "replace")
+            if resp.status == 200:
+                return text
+            last_err = RuntimeError(f"{action}: HTTP {resp.status} {resp.reason}: {text[:300]}")
+            # TV is busy / transitional; retry a SOAP fault a moment later.
+            if resp.status in (500, 503):
+                time.sleep(0.6)
+                continue
+            raise last_err
+        except (OSError, http.client.HTTPException) as e:
+            last_err = e
+            time.sleep(0.6)
+        finally:
+            conn.close()
+    raise RuntimeError(f"{action} failed after {attempts} attempts: {last_err}")
+
+
+def transport_state(controls):
+    try:
+        text = soap_call(controls, "AVTransport", "GetTransportInfo", {"InstanceID": 0}, timeout=4, attempts=1)
+    except Exception:
+        return None
+    m = re.search(r"<CurrentTransportState>(.*?)</CurrentTransportState>", text)
+    return m.group(1) if m else None
+
+
+class MediaHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("[http] " + (fmt % args) + "\n")
+
+    def do_HEAD(self):
+        self._serve(head=True)
+
+    def do_GET(self):
+        self._serve(head=False)
+
+    def _serve(self, head):
+        wanted = "/" + urllib.parse.quote(self.server.media_name)
+        path = urllib.parse.urlsplit(self.path).path
+        if path != wanted:
+            self.send_error(404, "Not found")
+            return
+        size = self.server.media_size
+        start, end = 0, size - 1
+        status = 200
+        rng = self.headers.get("Range")
+        if rng and rng.startswith("bytes=") and size > 0:
+            spec = rng[6:].split(",", 1)[0].strip()
+            try:
+                a, b = spec.split("-", 1)
+                if a == "":
+                    start = max(0, size - int(b))
+                else:
+                    start = int(a)
+                    end = int(b) if b else size - 1
+                end = min(end, size - 1)
+                if start >= size or start > end:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    return
+                status = 206
+            except ValueError:
+                pass
+        length = end - start + 1
+        self.send_response(status)
+        self.send_header("Content-Type", self.server.media_mime)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("transferMode.dlna.org", "Streaming")
+        self.send_header("contentFeatures.dlna.org", DLNA_FEATURES)
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        if head:
+            return
+        try:
+            with open(self.server.media_path, "rb") as f:
+                f.seek(start)
+                left = length
+                while left > 0:
+                    chunk = f.read(min(CHUNK, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+
+def make_server(path):
+    mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
+    if path.lower().endswith((".mkv", ".m4v", ".mov")):
+        mime = "video/mp4" if path.lower().endswith(".m4v") else mime
+    server = http.server.ThreadingHTTPServer(("0.0.0.0", 0), MediaHandler)
+    server.daemon_threads = True
+    server.media_path = path
+    server.media_name = os.path.basename(path)
+    server.media_size = os.path.getsize(path)
+    server.media_mime = mime
+    return server
+
+
+def build_metadata(name, url, mime, features=DLNA_FEATURES):
+    if mime.startswith("audio/"):
+        cls = "object.item.audioItem.musicTrack"
+    elif mime.startswith("image/"):
+        cls = "object.item.imageItem.photo"
+    else:
+        cls = "object.item.videoItem"
+    title = html.escape(os.path.splitext(name)[0])
+    return (
+        '<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
+        'xmlns:dc="http://purl.org/dc/elements/1.1/" '
+        'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" '
+        'xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/">'
+        f'<item id="1" parentID="0" restricted="1"><dc:title>{title}</dc:title>'
+        f'<upnp:class>{cls}</upnp:class>'
+        f'<res protocolInfo="http-get:*:{mime}:{features}">{html.escape(url)}</res>'
+        "</item></DIDL-Lite>"
+    )
+
+
+def local_ip_for(tv_host):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect((tv_host, 9))
+        return s.getsockname()[0]
+    except OSError:
+        return socket.gethostbyname(socket.gethostname())
+    finally:
+        s.close()
+
+
+# ---------------------------------------------------------------------------
+# Window streaming: capture one X11 window (even while it is hidden) and send
+# live H.264/AAC MPEG-TS to the TV, which pulls it over HTTP.
+# ---------------------------------------------------------------------------
+
+class WindowUnavailable(RuntimeError):
+    pass
+
+
+class WindowMinimized(WindowUnavailable):
+    pass
+
+
+class WindowResized(WindowUnavailable):
+    pass
+
+
+class XImage(ctypes.Structure):
+    _fields_ = [
+        ("width", ctypes.c_int), ("height", ctypes.c_int),
+        ("xoffset", ctypes.c_int), ("format", ctypes.c_int),
+        ("data", ctypes.c_void_p),
+        ("byte_order", ctypes.c_int), ("bitmap_unit", ctypes.c_int),
+        ("bitmap_bit_order", ctypes.c_int), ("bitmap_pad", ctypes.c_int),
+        ("depth", ctypes.c_int), ("bytes_per_line", ctypes.c_int),
+        ("bits_per_pixel", ctypes.c_int),
+        ("red_mask", ctypes.c_ulong), ("green_mask", ctypes.c_ulong),
+        ("blue_mask", ctypes.c_ulong),
+    ]
+
+
+class XRect(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_short), ("y", ctypes.c_short),
+        ("width", ctypes.c_ushort), ("height", ctypes.c_ushort),
+    ]
+
+
+class XWindowAttributes(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_int), ("y", ctypes.c_int),
+        ("width", ctypes.c_int), ("height", ctypes.c_int),
+        ("border_width", ctypes.c_int), ("depth", ctypes.c_int),
+        ("visual", ctypes.c_void_p), ("root", ctypes.c_ulong),
+        ("c_class", ctypes.c_int), ("bit_gravity", ctypes.c_int),
+        ("win_gravity", ctypes.c_int), ("backing_store", ctypes.c_int),
+        ("backing_planes", ctypes.c_ulong), ("backing_pixel", ctypes.c_ulong),
+        ("save_under", ctypes.c_int), ("colormap", ctypes.c_ulong),
+        ("map_installed", ctypes.c_int), ("map_state", ctypes.c_int),
+        ("all_event_masks", ctypes.c_long), ("your_event_mask", ctypes.c_long),
+        ("do_not_propagate_mask", ctypes.c_long),
+        ("override_redirect", ctypes.c_int), ("screen", ctypes.c_void_p),
+    ]
+
+
+XErrorHandler = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+_XLIB_CACHE = {}
+
+
+def load_xlibs():
+    if _XLIB_CACHE:
+        return _XLIB_CACHE["x11"], _XLIB_CACHE["xc"], _XLIB_CACHE["xe"]
+    names = (ctypes.util.find_library("X11"),
+             ctypes.util.find_library("Xcomposite"),
+             ctypes.util.find_library("Xext"))
+    if not all(names):
+        raise WindowUnavailable("Need libX11, libXcomposite and libXext for window streaming.")
+    x11 = ctypes.CDLL(names[0])
+    xc = ctypes.CDLL(names[1])
+    xe = ctypes.CDLL(names[2])
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    x11.XQueryTree.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),
+        ctypes.POINTER(ctypes.c_uint),
+    ]
+    x11.XFree.argtypes = [ctypes.c_void_p]
+    x11.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p]
+    x11.XGetImage.restype = ctypes.POINTER(XImage)
+    x11.XGetImage.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+        ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_int,
+    ]
+    x11.XDestroyImage.argtypes = [ctypes.POINTER(XImage)]
+    x11.XFreePixmap.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    x11.XGetInputFocus.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+    ]
+    x11.XSetInputFocus.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    x11.XSetErrorHandler.argtypes = [ctypes.c_void_p]
+    x11.XSetErrorHandler.restype = ctypes.c_void_p
+    xc.XCompositeRedirectWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int]
+    xc.XCompositeUnredirectWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int]
+    xc.XCompositeNameWindowPixmap.restype = ctypes.c_ulong
+    xc.XCompositeNameWindowPixmap.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    xe.XShapeCombineRectangles.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.POINTER(XRect), ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ]
+    _XLIB_CACHE.update({"x11": x11, "xc": xc, "xe": xe})
+    return x11, xc, xe
+
+
+class XWindowCapture:
+    """Redirects one X11 window to an offscreen pixmap so it can be read
+    while covered or hidden, and can hide the window itself with XShape."""
+
+    def __init__(self, wid):
+        self.x11, self.xc, self.xe = load_xlibs()
+        self.wid = int(wid)
+        self.dpy = self.x11.XOpenDisplay(None)
+        if not self.dpy:
+            raise WindowUnavailable("Cannot open the X display.")
+        self._error = 0
+        self._handler = XErrorHandler(self._on_error)
+        self.x11.XSetErrorHandler(ctypes.cast(self._handler, ctypes.c_void_p))
+        self.hidden = False
+        self.pixmap = 0
+        root, parent = self._tree(self.wid)
+        self.root, self.frame = root, parent
+        w, h, state = self._attrs()
+        if state != 2:
+            raise WindowUnavailable("That window is minimized or on another desktop; show it first.")
+        self.width, self.height = w, h
+        self._error = 0
+        # 0 = CompositeRedirectAutomatic: the server keeps drawing the window
+        # to the screen as usual, and also keeps an offscreen copy we can read.
+        self.xc.XCompositeRedirectWindow(self.dpy, self.wid, 0)
+        self.x11.XSync(self.dpy, 0)
+        if not self._refresh_pixmap():
+            raise WindowUnavailable("Could not read the window contents (XComposite unavailable).")
+        self._stale = False
+
+    def _on_error(self, _display, _event):
+        self._error = 1
+        return 0
+
+    def _tree(self, wid):
+        root = ctypes.c_ulong()
+        parent = ctypes.c_ulong()
+        children = ctypes.POINTER(ctypes.c_ulong)()
+        n = ctypes.c_uint()
+        ok = self.x11.XQueryTree(self.dpy, wid, ctypes.byref(root), ctypes.byref(parent),
+                                 ctypes.byref(children), ctypes.byref(n))
+        if not ok:
+            raise WindowUnavailable("Window does not exist.")
+        if children:
+            self.x11.XFree(children)
+        return root.value, parent.value
+
+    def _attrs(self):
+        self._error = 0
+        a = XWindowAttributes()
+        self.x11.XGetWindowAttributes(self.dpy, self.wid, ctypes.byref(a))
+        self.x11.XSync(self.dpy, 0)
+        if self._error:
+            raise WindowUnavailable("Window is gone.")
+        return a.width, a.height, a.map_state
+
+    def _is_descendant(self, win, ancestor):
+        cur = win
+        for _ in range(12):
+            if cur == ancestor:
+                return True
+            if cur in (0, 1, self.root):
+                return False
+            try:
+                _r, parent = self._tree(cur)
+            except WindowUnavailable:
+                return False
+            if parent in (0, cur):
+                return False
+            cur = parent
+        return False
+
+    def grab(self):
+        w, h, state = self._attrs()
+        if state != 2:
+            self._stale = True
+            raise WindowMinimized("Window was minimized or moved to another desktop.")
+        if (w, h) != (self.width, self.height):
+            self.width, self.height = w, h
+            self._stale = True
+            raise WindowResized(f"Window resized to {w}x{h}.")
+        if self._stale:
+            if not self._refresh_pixmap():
+                raise WindowUnavailable("Could not grab the window pixels.")
+            self._stale = False
+        self._error = 0
+        img = self.x11.XGetImage(self.dpy, self.pixmap, 0, 0, w, h,
+                                 ctypes.c_ulong(-1).value, 2)
+        self.x11.XSync(self.dpy, 0)
+        if not img or self._error:
+            raise WindowUnavailable("Could not grab the window pixels.")
+        im = img.contents
+        if im.bits_per_pixel != 32 or im.byte_order != 0:
+            self.x11.XDestroyImage(img)
+            raise WindowUnavailable("Unsupported X11 pixel format (need a 32-bit display).")
+        data = ctypes.string_at(im.data, im.bytes_per_line * im.height)
+        stride = im.bytes_per_line
+        self.x11.XDestroyImage(img)
+        if stride != w * 4:
+            data = b"".join(data[y * stride:y * stride + w * 4] for y in range(h))
+        return data
+
+    def _refresh_pixmap(self):
+        self._error = 0
+        self.pixmap = self.xc.XCompositeNameWindowPixmap(self.dpy, self.wid)
+        self.x11.XSync(self.dpy, 0)
+        ok = bool(self.pixmap) and not self._error
+        self._error = 0
+        return ok
+
+    def hide(self):
+        if self.frame == self.root:
+            print("This window has no title bar; it stays visible.", file=sys.stderr)
+            return False
+        focus = ctypes.c_ulong()
+        revert = ctypes.c_int()
+        self.x11.XGetInputFocus(self.dpy, ctypes.byref(focus), ctypes.byref(revert))
+        if self._is_descendant(focus.value, self.wid):
+            self.x11.XSetInputFocus(self.dpy, 1, 1, 0)  # PointerRoot
+            # Let the focus change finish before we change the shape, or the
+            # window manager re-applies the frame shape after us.
+            self.x11.XSync(self.dpy, 0)
+            time.sleep(0.15)
+        self._error = 0
+        # Empty the bounding shape of the window manager frame (title bar + client).
+        # The client stays mapped, so the app keeps drawing into the captured pixmap.
+        self.xe.XShapeCombineRectangles(self.dpy, self.frame, 0, 0, 0, None, 0, 0, 0)
+        self.x11.XSync(self.dpy, 0)
+        if self._error:
+            print("Could not hide the window (shape change failed).", file=sys.stderr)
+            return False
+        self.hidden = True
+        return True
+
+    def unhide(self):
+        if self.hidden:
+            self._error = 0
+            a = XWindowAttributes()
+            self.x11.XGetWindowAttributes(self.dpy, self.frame, ctypes.byref(a))
+            rect = XRect(0, 0, max(1, a.width), max(1, a.height))
+            self.xe.XShapeCombineRectangles(self.dpy, self.frame, 0, 0, 0,
+                                            ctypes.byref(rect), 1, 0, 0)
+            self.x11.XSync(self.dpy, 0)
+            self.hidden = False
+
+    def close(self):
+        try:
+            self.unhide()
+            if self.pixmap:
+                self.x11.XFreePixmap(self.dpy, self.pixmap)
+            self.xc.XCompositeUnredirectWindow(self.dpy, self.wid, 0)
+            self.x11.XSync(self.dpy, 0)
+            self.x11.XCloseDisplay(self.dpy)
+        except Exception:
+            pass
+
+
+def window_title(wid):
+    try:
+        return subprocess.check_output(["xdotool", "getwindowname", str(wid)],
+                                       text=True, timeout=3).strip()
+    except Exception:
+        return "?"
+
+
+def window_attrs(wid):
+    try:
+        out = subprocess.check_output(["xwininfo", "-id", str(wid)], text=True,
+                                      stderr=subprocess.DEVNULL, timeout=3)
+    except Exception:
+        return None
+    w = re.search(r"Width:\s*(\d+)", out)
+    h = re.search(r"Height:\s*(\d+)", out)
+    m = re.search(r"Map State:\s*(\S+)", out)
+    if not (w and h and m):
+        return None
+    return int(w.group(1)), int(h.group(1)), m.group(1)
+
+
+def find_window_ids(pattern, viewable_only=True):
+    try:
+        out = subprocess.check_output(["xdotool", "search", "--name", pattern],
+                                      text=True, stderr=subprocess.DEVNULL, timeout=5)
+    except (subprocess.CalledProcessError, OSError):
+        return []
+    found = []
+    for tok in reversed(out.split()):
+        if not tok.isdigit():
+            continue
+        wid = int(tok)
+        info = window_attrs(wid)
+        if not info:
+            continue
+        w, h, state = info
+        if viewable_only and (state != "IsViewable" or w < 64 or h < 64):
+            continue
+        found.append(wid)
+    return found
+
+
+def find_ffmpeg(hw=False):
+    if hw:
+        for candidate in ("/usr/bin/ffmpeg", shutil.which("ffmpeg")):
+            if candidate and os.path.exists(candidate):
+                try:
+                    r = subprocess.run([candidate, "-hide_banner", "-encoders"],
+                                       capture_output=True, text=True, timeout=5)
+                    if "h264_vaapi" in (r.stdout or ""):
+                        return candidate
+                except Exception:
+                    pass
+    path = shutil.which("ffmpeg")
+    if not path:
+        here = os.path.dirname(os.path.realpath(__file__))
+        candidate = os.path.join(here, "ffmpeg")
+        if os.path.exists(candidate):
+            path = candidate
+    return path
+
+
+def select_window_click(verb="cast"):
+    print(f"Click the window you want to {verb}...", file=sys.stderr, flush=True)
+    try:
+        r = subprocess.run(["xdotool", "selectwindow"], capture_output=True, text=True,
+                           timeout=120)
+    except Exception as e:
+        raise WindowUnavailable(f"Could not select a window: {e}")
+    wid = r.stdout.strip()
+    if not wid.isdigit():
+        raise WindowUnavailable("No window selected.")
+    return int(wid)
+
+
+def restore_hidden_windows(pattern):
+    ids = find_window_ids(pattern, viewable_only=False)
+    if not ids:
+        # shaped windows may still match when searched directly by title
+        try:
+            out = subprocess.check_output(["xdotool", "search", "--name", pattern],
+                                          text=True, stderr=subprocess.DEVNULL, timeout=5)
+            ids = [int(t) for t in out.split() if t.isdigit()]
+        except Exception:
+            ids = []
+    if not ids:
+        raise SystemExit(f"No window matches: {pattern}")
+    x11, _xc, xe = load_xlibs()
+    dpy = x11.XOpenDisplay(None)
+    if not dpy:
+        raise SystemExit("Cannot open the X display.")
+    for wid in ids:
+        root = ctypes.c_ulong()
+        parent = ctypes.c_ulong()
+        children = ctypes.POINTER(ctypes.c_ulong)()
+        n = ctypes.c_uint()
+        x11.XQueryTree(dpy, wid, ctypes.byref(root), ctypes.byref(parent),
+                       ctypes.byref(children), ctypes.byref(n))
+        if children:
+            x11.XFree(children)
+        frame = parent.value if parent.value not in (0, root.value) else wid
+        a = XWindowAttributes()
+        x11.XGetWindowAttributes(dpy, frame, ctypes.byref(a))
+        rect = XRect(0, 0, max(1, a.width), max(1, a.height))
+        xe.XShapeCombineRectangles(dpy, frame, 0, 0, 0, ctypes.byref(rect), 1, 0, 0)
+        print(f"Restored window: {window_title(wid)} (id {wid})", file=sys.stderr)
+    x11.XSync(dpy, 0)
+    x11.XCloseDisplay(dpy)
+
+
+def _norm(s):
+    return re.sub(r"[^a-z0-9]+", "", (s or "").lower())
+
+
+def window_app_tokens(wid):
+    """Names of the app that owns this window (used to find its audio stream)."""
+    tokens = set()
+    try:
+        out = subprocess.check_output(["xprop", "-id", str(wid), "WM_CLASS"],
+                                      text=True, timeout=3)
+        tokens.update(_norm(v) for v in re.findall(r'"([^"]+)"', out))
+    except Exception:
+        pass
+    pid = None
+    try:
+        out = subprocess.check_output(["xprop", "-id", str(wid), "_NET_WM_PID"],
+                                      text=True, timeout=3)
+        m = re.search(r"=\s*(\d+)", out)
+        if m:
+            pid = int(m.group(1))
+    except Exception:
+        pass
+    if pid:
+        try:
+            tokens.add(_norm(open(f"/proc/{pid}/comm").read()))
+        except OSError:
+            pass
+        try:
+            tokens.add(_norm(os.path.basename(os.readlink(f"/proc/{pid}/exe"))))
+        except OSError:
+            pass
+    extra = set()
+    for t in list(tokens):
+        for suf in ("bin", "stable", "browser", "esr"):
+            if t.endswith(suf) and len(t) > len(suf) + 2:
+                extra.add(t[:-len(suf)])
+    tokens |= extra
+    tokens.discard("")
+    return pid, tokens
+
+
+def pactl_sink_inputs():
+    try:
+        out = subprocess.check_output(["pactl", "list", "sink-inputs"],
+                                      text=True, timeout=4)
+    except Exception:
+        return []
+    result = []
+    for block in out.split("Sink Input #")[1:]:
+        idx = block.split("\n", 1)[0].strip()
+        if not idx.isdigit():
+            continue
+        sink_m = re.search(r"^\s*Sink:\s*(\d+)", block, re.M)
+        props = dict(re.findall(r'(\S+) = "([^"]*)"', block))
+        result.append({
+            "index": idx,
+            "sink": sink_m.group(1) if sink_m else "",
+            "app": props.get("application.name", ""),
+            "binary": props.get("application.process.binary", ""),
+            "pid": props.get("application.process.id", ""),
+        })
+    return result
+
+
+def pactl_sink_names():
+    names = {}
+    try:
+        out = subprocess.check_output(["pactl", "list", "short", "sinks"],
+                                      text=True, timeout=4)
+    except Exception:
+        return names
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2:
+            names[parts[0]] = parts[1]
+    return names
+
+
+def write_all(fd, data, stop_evt=None):
+    """Write to a non-blocking pipe/FIFO, waiting for room and checking stop."""
+    view = memoryview(data)
+    while view:
+        if stop_evt is not None and stop_evt.is_set():
+            raise OSError("stopped")
+        try:
+            n = os.write(fd, view)
+            if n <= 0:
+                raise OSError("write failed")
+            view = view[n:]
+            continue
+        except BlockingIOError:
+            pass
+        except InterruptedError:
+            continue
+        select.select([], [fd], [], 0.2)
+
+
+def capture_window_loop(cap, vfd, fps, stop_evt, write, capture_err, on_resize=None):
+    """Write window frames to vfd at fps until stop_evt is set.
+
+    If the window is minimized or on another desktop, keep the stream alive
+    with the last frame and check again about 4 times per second. If the
+    window changes size, call on_resize so the encoder can be restarted.
+    """
+    period = 1.0 / fps
+    next_t = time.monotonic()
+    last_frame = bytes(cap.width * cap.height * 4)
+    paused = False
+    retry_t = 0.0
+    try:
+        while not stop_evt.is_set():
+            now = time.monotonic()
+            if paused and now < retry_t:
+                frame = last_frame
+            else:
+                try:
+                    frame = cap.grab()
+                    if paused:
+                        paused = False
+                        print("Window is visible again. Live view resumed.",
+                              file=sys.stderr)
+                except WindowMinimized:
+                    if not paused:
+                        paused = True
+                        print("Window was minimized or moved to another desktop. "
+                              "Stream continues with the last frame. Show it "
+                              "again to resume.", file=sys.stderr)
+                    retry_t = now + 0.25
+                    frame = last_frame
+                except WindowResized:
+                    if on_resize is None:
+                        raise
+                    print(f"Window resized to {cap.width}x{cap.height}. "
+                          "Restarting the video encoder.", file=sys.stderr)
+                    on_resize(cap.width, cap.height)
+                    last_frame = bytes(cap.width * cap.height * 4)
+                    frame = last_frame
+                    retry_t = 0.0
+            last_frame = frame
+            write(vfd, frame, stop_evt)
+            next_t += period
+            delay = next_t - time.monotonic()
+            if delay > 0:
+                stop_evt.wait(delay)
+            elif delay < -2 * period:
+                next_t = time.monotonic()
+    except WindowUnavailable as e:
+        capture_err.append(str(e))
+    except OSError as e:
+        if not stop_evt.is_set():
+            capture_err.append(f"video pipe error: {e}")
+
+
+class WindowAudio:
+    """Sends one window app's sound to the TV and keeps the laptop quiet for it.
+
+    The app's audio stream is moved to a private virtual sink; we record that
+    sink's monitor with parec. The laptop speakers stay silent for that app,
+    while all other laptop sounds continue as normal. On stop the stream is
+    moved back to its original output."""
+
+    def __init__(self, wid):
+        self.wid = wid
+        self.pid, self.tokens = window_app_tokens(wid)
+        self.sink_name = f"dlna_cast_{os.getpid()}"
+        self.sink_index = None
+        self.module_id = None
+        self.moved = {}
+        self.stop_evt = threading.Event()
+        self.parec = None
+        self.reader = self.watcher = self.writer = None
+        self.buf = bytearray()
+        self.buf_cond = threading.Condition()
+        self.afd = None
+        self.matched_once = False
+
+    def prepare(self):
+        if not (shutil.which("pactl") and shutil.which("parec")):
+            print("Audio: pactl/parec not found; casting without sound.", file=sys.stderr)
+            return False
+        try:
+            r = subprocess.run(
+                ["pactl", "load-module", "module-null-sink",
+                 f"sink_name={self.sink_name}", "rate=48000", "channels=2"],
+                capture_output=True, text=True, timeout=5,
+            )
+        except Exception as e:
+            print(f"Audio: could not set up sound ({e}); casting without sound.", file=sys.stderr)
+            return False
+        if r.returncode != 0:
+            msg = (r.stderr or r.stdout).strip()
+            print(f"Audio: could not set up sound ({msg}); casting without sound.",
+                  file=sys.stderr)
+            return False
+        self.module_id = r.stdout.strip()
+        for idx, name in pactl_sink_names().items():
+            if name == self.sink_name:
+                self.sink_index = idx
+        return True
+
+    def begin(self, afd, logf):
+        self.afd = afd
+        try:
+            self.parec = subprocess.Popen(
+                ["parec", "-d", self.sink_name + ".monitor", "--format=s16le",
+                 "--rate=48000", "--channels=2", "--latency-msec=100", "--raw"],
+                stdout=subprocess.PIPE, stderr=logf,
+            )
+            self.reader = threading.Thread(target=self._read_audio, daemon=True)
+            self.reader.start()
+        except Exception as e:
+            print(f"Audio: could not start recording ({e}); continuing silent.", file=sys.stderr)
+            self.parec = None
+        self.writer = threading.Thread(target=self._write_audio, daemon=True)
+        self.writer.start()
+        self.route_streams()
+        self.watcher = threading.Thread(target=self._watch, daemon=True)
+        self.watcher.start()
+
+    def _read_audio(self):
+        try:
+            fd = self.parec.stdout.fileno()
+        except Exception:
+            return
+        while not self.stop_evt.is_set():
+            try:
+                chunk = os.read(fd, 8192)
+            except OSError:
+                break
+            if not chunk:
+                break
+            with self.buf_cond:
+                self.buf.extend(chunk)
+                if len(self.buf) > 192000:  # keep at most ~1 s to limit delay
+                    del self.buf[:len(self.buf) - 192000]
+                self.buf_cond.notify_all()
+
+    def _write_audio(self):
+        chunk_bytes = 3840  # 20 ms of 48 kHz stereo s16le
+        silence = bytes(chunk_bytes)
+        next_t = time.monotonic()
+        while not self.stop_evt.is_set():
+            data = None
+            with self.buf_cond:
+                if self.buf:
+                    take = min(chunk_bytes, len(self.buf))
+                    data = bytes(self.buf[:take])
+                    del self.buf[:take]
+            if data is None:
+                out = silence
+            elif len(data) < chunk_bytes:
+                out = data + bytes(chunk_bytes - len(data))
+            else:
+                out = data
+            try:
+                write_all(self.afd, out, self.stop_evt)
+            except OSError:
+                break
+            next_t += chunk_bytes / 192000.0
+            delay = next_t - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            elif delay < -0.1:
+                next_t = time.monotonic()
+
+    def _matches(self, si):
+        if si["pid"] and self.pid and si["pid"] == str(self.pid):
+            return True
+        for value in (si["app"], si["binary"]):
+            n = _norm(value)
+            if n and n in self.tokens:
+                return True
+        pid = si["pid"]
+        if pid and pid.isdigit():
+            try:
+                comm = _norm(open(f"/proc/{pid}/comm").read())
+                if comm and comm in self.tokens:
+                    return True
+            except OSError:
+                pass
+        return False
+
+    def route_streams(self):
+        sinks = pactl_sink_names()
+        for si in pactl_sink_inputs():
+            idx = si["index"]
+            if idx in self.moved:
+                continue
+            if self.sink_index and si["sink"] == self.sink_index:
+                continue
+            if not self._matches(si):
+                continue
+            orig = sinks.get(si["sink"], "")
+            try:
+                r = subprocess.run(["pactl", "move-sink-input", idx, self.sink_name],
+                                   capture_output=True, text=True, timeout=3)
+            except Exception:
+                continue
+            if r.returncode == 0:
+                self.moved[idx] = orig
+                if not self.matched_once:
+                    self.matched_once = True
+                    who = si["app"] or si["binary"] or "window"
+                    print(f"Audio: sending {who} sound to the TV (laptop stays quiet for it).",
+                          file=sys.stderr)
+
+    def _watch(self):
+        while not self.stop_evt.is_set():
+            try:
+                self.route_streams()
+            except Exception:
+                pass
+            self.stop_evt.wait(0.7)
+
+    def close(self):
+        self.stop_evt.set()
+        with self.buf_cond:
+            self.buf_cond.notify_all()
+        if self.watcher:
+            self.watcher.join(timeout=0.5)
+        if self.parec and self.parec.poll() is None:
+            self.parec.terminate()
+            try:
+                self.parec.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                self.parec.kill()
+                self.parec.wait()
+        if self.parec and self.parec.stdout:
+            try:
+                self.parec.stdout.close()
+            except Exception:
+                pass
+        for idx, orig in list(self.moved.items()):
+            if not orig:
+                continue
+            try:
+                subprocess.run(["pactl", "move-sink-input", idx, orig],
+                               capture_output=True, timeout=3)
+            except Exception:
+                pass
+        if self.module_id:
+            try:
+                subprocess.run(["pactl", "unload-module", self.module_id],
+                               capture_output=True, timeout=3)
+            except Exception:
+                pass
+
+
+class LiveStream:
+    """Ring buffer fed by ffmpeg's MPEG-TS stdout; TV clients read live."""
+
+    def __init__(self, proc, max_bytes=4 * 1024 * 1024):
+        self.proc = proc
+        self.cond = threading.Condition()
+        self.buf = bytearray()
+        self.written = 0
+        self.max_bytes = max_bytes
+        self.closed = False
+        self.restarting = False
+        self.reader = None
+        self._start_reader(proc)
+
+    def _start_reader(self, proc):
+        self.reader = threading.Thread(target=self._reader, args=(proc,),
+                                       daemon=True)
+        self.reader.start()
+
+    def begin_restart(self):
+        """Keep the stream open while the encoder is replaced."""
+        with self.cond:
+            self.restarting = True
+            self.closed = False
+            self.cond.notify_all()
+
+    def restart(self, proc):
+        """Read from a new encoder process into the same live buffer."""
+        with self.cond:
+            self.proc = proc
+            self.restarting = False
+            self.closed = False
+            self.cond.notify_all()
+        self._start_reader(proc)
+
+    def _reader(self, proc):
+        fd = proc.stdout.fileno()
+        while True:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                chunk = b""
+            if not chunk:
+                break
+            with self.cond:
+                if self.proc is not proc:
+                    return
+                self.buf.extend(chunk)
+                self.written += len(chunk)
+                if len(self.buf) > self.max_bytes:
+                    del self.buf[:len(self.buf) - self.max_bytes]
+                self.cond.notify_all()
+        with self.cond:
+            if self.proc is proc and not self.restarting:
+                self.closed = True
+                self.cond.notify_all()
+
+    def wait_bytes(self, minimum, timeout):
+        end = time.time() + timeout
+        with self.cond:
+            while self.written < minimum and not self.closed:
+                left = end - time.time()
+                if left <= 0:
+                    break
+                self.cond.wait(min(left, 0.5))
+            return self.written >= minimum and not self.closed
+
+    def starts_with_ts(self):
+        with self.cond:
+            return len(self.buf) > 188 and self.buf[0] == 0x47 and self.buf[188] == 0x47
+
+    def stream_to(self, wfile):
+        with self.cond:
+            buf = bytes(self.buf)
+            base = self.written - len(buf)
+        start = max(0, len(buf) - 188 * 3)
+        while start > 0 and not (
+            buf[start] == 0x47 and start + 376 < len(buf)
+            and buf[start + 188] == 0x47 and buf[start + 376] == 0x47
+        ):
+            start -= 1
+        if len(buf) < 376:
+            start = 0
+        pos = base + start
+        while True:
+            with self.cond:
+                while self.written <= pos and not self.closed:
+                    self.cond.wait(1.0)
+                if self.closed and self.written <= pos:
+                    break
+                base = self.written - len(self.buf)
+                if pos < base:
+                    pos = base
+                chunk = bytes(self.buf[pos - base:])
+                pos = self.written
+            if not chunk:
+                continue
+            wfile.write(chunk)
+            wfile.flush()
+
+
+class LiveHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("[http] " + (fmt % args) + "\n")
+
+    def do_HEAD(self):
+        self._start(head=True)
+
+    def do_GET(self):
+        self._start(head=False)
+
+    def _start(self, head):
+        if urllib.parse.urlsplit(self.path).path not in ("/stream.ts", "/live.ts", "/"):
+            self.send_error(404, "Not found")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "video/mpeg")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Accept-Ranges", "none")
+        self.send_header("transferMode.dlna.org", "Streaming")
+        self.send_header("contentFeatures.dlna.org", LIVE_FEATURES)
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        if head:
+            return
+        try:
+            self.server.live.stream_to(self.wfile)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+
+def make_live_server(live, port):
+    server = http.server.ThreadingHTTPServer(("0.0.0.0", port), LiveHandler)
+    server.daemon_threads = True
+    server.live = live
+    return server
+
+
+def pick_port(start):
+    for port in range(start, start + 30):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("0.0.0.0", port))
+            return port
+        except OSError:
+            continue
+        finally:
+            s.close()
+    raise SystemExit(f"No free TCP port in {start}-{start + 29}")
+
+
+def build_window_ffmpeg_cmd(ffmpeg, src_w, src_h, out_w, out_h, fps, bitrate,
+                            use_audio, vfifo, afifo, audio_bitrate, hw=False):
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+           "-f", "rawvideo", "-pix_fmt", "bgr0", "-s", f"{src_w}x{src_h}",
+           "-r", str(fps), "-i", vfifo]
+    if use_audio:
+        cmd += ["-f", "s16le", "-ar", "48000", "-ac", "2", "-i", afifo]
+    if hw:
+        qp = max(18, min(35, 40 - bitrate // 300))
+        cmd += ["-vaapi_device", "/dev/dri/renderD128",
+                "-vf", f"scale={out_w}:{out_h}:flags=fast_bilinear,format=nv12,hwupload",
+                "-c:v", "h264_vaapi", "-qp", str(qp), "-bf", "0", "-g", str(fps)]
+    else:
+        cmd += ["-vf", f"scale={out_w}:{out_h}:flags=fast_bilinear,format=yuv420p",
+                "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                "-pix_fmt", "yuv420p", "-bf", "0", "-g", str(fps),
+                "-x264-params", "repeat-headers=1",
+                "-b:v", f"{bitrate}k", "-maxrate", f"{bitrate}k",
+                "-bufsize", f"{bitrate * 2}k"]
+    if use_audio:
+        cmd += ["-c:a", "aac", "-b:a", audio_bitrate, "-ar", "48000", "-ac", "2"]
+    cmd += ["-f", "mpegts", "-flush_packets", "1", "pipe:1"]
+    return cmd
+
+
+def restart_encoder(proc, live, vfd, ffmpeg, src_w, src_h, out_w, out_h, fps,
+                    bitrate, use_audio, vfifo, afifo, audio_bitrate, logf, hw=False):
+    """Replace the ffmpeg process after a window resize."""
+    live.begin_restart()
+    if proc and proc.poll() is None:
+        proc.kill()
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
+    # Remove old raw frames from the FIFO so the new encoder starts clean.
+    while True:
+        try:
+            if not os.read(vfd, 65536):
+                break
+        except (BlockingIOError, OSError):
+            break
+    cmd = build_window_ffmpeg_cmd(ffmpeg, src_w, src_h, out_w, out_h, fps,
+                                  bitrate, use_audio, vfifo, afifo,
+                                  audio_bitrate, hw=hw)
+    new_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=logf,
+                                stdin=subprocess.DEVNULL, start_new_session=True)
+    live.restart(new_proc)
+    return new_proc
+
+
+def compute_window_size(w, h, max_size):
+    if max_size and max_size.lower() == "native":
+        mw, mh = w, h
+    else:
+        m = re.match(r"^(\d+)x(\d+)$", (max_size or "1280x720").lower())
+        if not m:
+            raise SystemExit("--size must be WxH (e.g. 1280x720) or native")
+        mw, mh = int(m.group(1)), int(m.group(2))
+    scale = min(mw / float(w), mh / float(h), 1.0)
+    ow = max(2, int(w * scale) // 2 * 2)
+    oh = max(2, int(h * scale) // 2 * 2)
+    return ow, oh
+
+
+def show_log(path, lines=12):
+    try:
+        content = open(path, "r", errors="replace").read().splitlines()
+        for line in [x for x in content if x.strip()][-lines:]:
+            print("  ffmpeg:", line, file=sys.stderr)
+    except OSError:
+        pass
+
+
+def stream_window(args, controls, tv_host):
+    try:
+        if args.window_id:
+            wid = args.window_id
+        elif args.window:
+            wid = select_window_click()
+        else:
+            ids = find_window_ids(args.window_title)
+            if not ids:
+                raise SystemExit(f"No visible window matches: {args.window_title}")
+            wid = ids[0]
+        title = window_title(wid)
+        print(f"Window: {title} (id {wid})", file=sys.stderr)
+        cap = XWindowCapture(wid)
+    except WindowUnavailable as e:
+        raise SystemExit(str(e))
+
+    hw = getattr(args, "hw", False)
+    ffmpeg = find_ffmpeg(hw=hw)
+    if not ffmpeg:
+        cap.close()
+        raise SystemExit("ffmpeg not found.")
+    use_hw = hw and "h264_vaapi" in subprocess.run(
+        [ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=5
+    ).stdout
+    if hw and not use_hw:
+        print("Hardware H.264 encoder not available; using software.", file=sys.stderr)
+
+    src_w, src_h = cap.width, cap.height
+    out_w, out_h = compute_window_size(src_w, src_h, args.size)
+    fps = max(5, min(args.fps, 60))
+    bitrate = max(300, args.bitrate)
+    port = pick_port(args.port)
+
+    tmpdir = tempfile.mkdtemp(prefix="dlna-cast-")
+    vfifo = os.path.join(tmpdir, "video.fifo")
+    afifo = os.path.join(tmpdir, "audio.fifo")
+    os.mkfifo(vfifo)
+    os.mkfifo(afifo)
+
+    audio = None
+    use_audio = not args.no_audio
+    if use_audio:
+        audio = WindowAudio(wid)
+        if not audio.prepare():
+            audio = None
+            use_audio = False
+    afd = None
+    vfd = None
+    fflog = None
+    alog = None
+    proc = None
+    server = None
+    cap_thread = None
+    capture_stop = threading.Event()
+    encoder_busy = threading.Event()
+    capture_err = []
+    hidden = False
+    cast_started = False
+    natural_end = False
+    seen_playing = False
+
+    try:
+        cmd = build_window_ffmpeg_cmd(ffmpeg, src_w, src_h, out_w, out_h, fps,
+                                      bitrate, use_audio, vfifo, afifo, "160k",
+                                      hw=use_hw)
+
+        fflog = open(FFMPEG_LOG, "w")
+        alog = open(AUDIO_LOG, "w")
+        # O_RDWR keeps both ends open, so ffmpeg and the writers never deadlock
+        # while opening and probing the two FIFOs; write_all() is non-blocking.
+        vfd = os.open(vfifo, os.O_RDWR | os.O_NONBLOCK)
+        if use_audio:
+            afd = os.open(afifo, os.O_RDWR | os.O_NONBLOCK)
+            audio.begin(afd, alog)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=fflog,
+                                stdin=subprocess.DEVNULL, start_new_session=True)
+        if cast_config is not None:
+            cast_config.write_pidfile(PID_FILE, [proc.pid])
+
+        live = LiveStream(proc)
+        server = make_live_server(live, port)
+        threading.Thread(target=lambda: server.serve_forever(poll_interval=0.2),
+                         daemon=True).start()
+
+        def on_resize(new_w, new_h):
+            nonlocal proc
+            encoder_busy.set()
+            try:
+                proc = restart_encoder(proc, live, vfd, ffmpeg, new_w, new_h,
+                                       out_w, out_h, fps, bitrate, use_audio,
+                                       vfifo, afifo, "160k", fflog, hw=use_hw)
+            finally:
+                encoder_busy.clear()
+
+        if not args.show:
+            hidden = cap.hide()
+            if hidden:
+                print("Window hidden. Press Ctrl+C here to stop (or restore it with: "
+                      "dlna-cast --unhide <title>).", file=sys.stderr)
+        cap_thread = threading.Thread(
+            target=capture_window_loop,
+            args=(cap, vfd, fps, capture_stop, write_all, capture_err, on_resize),
+            daemon=True,
+        )
+        cap_thread.start()
+
+        ready = False
+        end = time.time() + 12
+        while time.time() < end:
+            if capture_err or proc.poll() is not None:
+                break
+            if live.wait_bytes(188 * 12, timeout=0.5):
+                ready = True
+                break
+        if not ready or not live.starts_with_ts():
+            print("Could not start the live video stream.", file=sys.stderr)
+            if capture_err:
+                print(f"  {capture_err[0]}", file=sys.stderr)
+            show_log(FFMPEG_LOG)
+            return False
+
+        cur = transport_state(controls)
+        if cur in ("PLAYING", "PAUSED_PLAYBACK", "TRANSITIONING"):
+            try:
+                soap_call(controls, "AVTransport", "Stop", {"InstanceID": 0},
+                          timeout=5, attempts=2)
+            except Exception:
+                pass
+        url = f"http://{local_ip_for(tv_host)}:{port}/stream.ts"
+        meta = build_metadata(f"Window: {title}", url, "video/mpeg", LIVE_FEATURES)
+        print(f"Streaming {src_w}x{src_h} -> {out_w}x{out_h} @ {fps} fps, "
+              f"{bitrate} kbps" + (" with audio" if use_audio else " (no audio)"),
+              file=sys.stderr)
+        print(f"Live URL: {url}   (ffmpeg log: {FFMPEG_LOG})", file=sys.stderr)
+        soap_call(controls, "AVTransport", "SetAVTransportURI",
+                  {"InstanceID": 0, "CurrentURI": url, "CurrentURIMetaData": meta}, timeout=10)
+        cast_started = True
+        soap_call(controls, "AVTransport", "Play", {"InstanceID": 0, "Speed": 1}, timeout=10)
+        print("Live stream sent. Press Ctrl+C here to stop sharing.", file=sys.stderr)
+
+        started = time.time()
+        stopped_polls = 0
+        while True:
+            if capture_err:
+                print(f"Capture stopped: {capture_err[0]}", file=sys.stderr)
+                break
+            if not encoder_busy.is_set() and proc.poll() is not None:
+                print("Video encoder stopped unexpectedly.", file=sys.stderr)
+                show_log(FFMPEG_LOG)
+                break
+            state = transport_state(controls)
+            now = time.time()
+            if state == "PLAYING":
+                if not seen_playing:
+                    print("TV is PLAYING the live window stream.", file=sys.stderr)
+                seen_playing = True
+                stopped_polls = 0
+            elif seen_playing and state in ("STOPPED", "NO_MEDIA_PRESENT"):
+                stopped_polls += 1
+                if stopped_polls >= 2:
+                    print("TV stopped playback.", file=sys.stderr)
+                    natural_end = True
+                    break
+            elif not seen_playing and now - started > 20 and state in ("STOPPED", "NO_MEDIA_PRESENT", None):
+                print(f"TV did not start the stream (state={state}).", file=sys.stderr)
+                break
+            if now - started > 6 * 3600:
+                print("Stopping after 6 hour limit.", file=sys.stderr)
+                break
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print("\nStopping...", file=sys.stderr)
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+    finally:
+        capture_stop.set()
+        # Bring the window back first so the laptop is usable again right away.
+        if hidden:
+            cap.unhide()
+            hidden = False
+            print("Window restored.", file=sys.stderr)
+        if cast_started and not natural_end:
+            try:
+                soap_call(controls, "AVTransport", "Stop", {"InstanceID": 0},
+                          timeout=5, attempts=2)
+                print("TV playback stopped.", file=sys.stderr)
+            except Exception as e:
+                print(f"Could not stop TV: {e}", file=sys.stderr)
+        if proc and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
+        if cast_config is not None:
+            cast_config.remove_pidfile(PID_FILE)
+        if cap_thread:
+            cap_thread.join(timeout=1)
+        if audio:
+            audio.close()
+        for fd in (vfd, afd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        if server:
+            try:
+                server.shutdown()
+                server.server_close()
+            except Exception:
+                pass
+        if fflog:
+            fflog.close()
+        if alog:
+            alog.close()
+        cap.close()
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Cast a local media file, or a live window, to a DLNA TV"
+    )
+    ap.add_argument("file", nargs="?", help="video/audio file to play")
+    ap.add_argument("--window", action="store_true",
+                    help="click a window to stream it live to the TV")
+    ap.add_argument("--window-id", type=int, metavar="ID",
+                    help="stream the window with this X11 id")
+    ap.add_argument("--window-title", metavar="REGEX",
+                    help="stream the window whose title matches REGEX")
+    ap.add_argument("--show", action="store_true",
+                    help="window mode: keep the window visible (default: hide it while casting)")
+    ap.add_argument("--no-audio", action="store_true",
+                    help="window mode: do not capture the window app's sound")
+    ap.add_argument("--fps", type=int, default=25, help="window mode: frame rate (default: 25)")
+    ap.add_argument("--bitrate", type=int, default=4500,
+                    help="window mode: video bitrate in kbps (default: 4500)")
+    ap.add_argument("--hw", dest="hw", action="store_true", default=True,
+                    help="use hardware H.264 encoding when available (default)")
+    ap.add_argument("--no-hw", dest="hw", action="store_false",
+                    help="force software H.264 encoding")
+    ap.add_argument("--size", default="1280x720",
+                    help="window mode: max output size WxH or native (default: 1280x720)")
+    ap.add_argument("--port", type=int, default=8090,
+                    help="window mode: HTTP port to start trying (default: 8090)")
+    ap.add_argument("--unhide", metavar="REGEX",
+                    help="make a window hidden by this tool visible again, then exit")
+    ap.add_argument("--tv", default="", help="TV device description URL (auto-discovered by default)")
+    ap.add_argument("--profile", metavar="NAME", help="load settings from a named profile")
+    ap.add_argument("--save-profile", metavar="NAME", help="save current settings as a named profile")
+    ap.add_argument("--list-profiles", action="store_true", help="list saved profiles and exit")
+    args = ap.parse_args()
+
+    if args.list_profiles:
+        print("Profiles:")
+        for n in (cast_config.list_profiles() if cast_config else []):
+            print("  " + n)
+        return
+
+    if args.profile and cast_config:
+        prof = cast_config.get_profile(args.profile)
+        if not prof:
+            raise SystemExit(f"Profile not found: {args.profile}")
+        if not args.tv and prof.get("tv"):
+            args.tv = prof["tv"]
+
+    if args.save_profile and cast_config:
+        cast_config.set_profile(args.save_profile, {"tv": args.tv})
+        print(f"Saved profile: {args.save_profile}", file=sys.stderr)
+        return
+
+    if args.unhide:
+        restore_hidden_windows(args.unhide)
+        return
+
+    def on_signal(_sig, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGHUP, on_signal)
+
+    if cast_config is not None:
+        cast_config.cleanup_stale_pid(PID_FILE)
+
+    location = args.tv or discover_tv()
+    if not location:
+        raise SystemExit("TV not found. Set DLNA_TV or pass --tv <url>.")
+    name, _base, controls = describe(location)
+    tv_host = urllib.parse.urlsplit(location).hostname
+    print(f"TV: {name} ({location})", file=sys.stderr)
+
+    if args.window or args.window_id or args.window_title:
+        result = stream_window(args, controls, tv_host)
+        if result is False and getattr(args, "hw", True):
+            print("Falling back to software encoding.", file=sys.stderr)
+            args.hw = False
+            stream_window(args, controls, tv_host)
+        return
+
+    if not args.file:
+        ap.error("give a media file, or use --window / --window-title")
+    path = os.path.abspath(os.path.expanduser(args.file))
+    if not os.path.isfile(path):
+        ap.error(f"not a file: {path}")
+
+    server = make_server(path)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://{local_ip_for(tv_host)}:{port}/{urllib.parse.quote(server.media_name)}"
+    print(f"Serving {path} at {url}", file=sys.stderr)
+
+    stopped = {"done": False}
+
+    def stop_playback():
+        if stopped["done"]:
+            return
+        stopped["done"] = True
+        try:
+            soap_call(controls, "AVTransport", "Stop", {"InstanceID": 0}, timeout=5, attempts=2)
+            print("TV playback stopped.", file=sys.stderr)
+        except Exception as e:
+            print(f"Stop failed: {e}", file=sys.stderr)
+
+    def on_signal(_sig, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGHUP, on_signal)
+
+    seen_playing = False
+    natural_end = False
+    try:
+        cur = transport_state(controls)
+        if cur in ("PLAYING", "PAUSED_PLAYBACK", "TRANSITIONING"):
+            try:
+                soap_call(controls, "AVTransport", "Stop", {"InstanceID": 0}, timeout=5, attempts=2)
+            except Exception:
+                pass
+        meta = build_metadata(server.media_name, url, server.media_mime)
+        soap_call(controls, "AVTransport", "SetAVTransportURI",
+                  {"InstanceID": 0, "CurrentURI": url, "CurrentURIMetaData": meta}, timeout=10)
+        soap_call(controls, "AVTransport", "Play", {"InstanceID": 0, "Speed": 1}, timeout=10)
+        print("Play sent; keeping media server alive. Press Ctrl+C to stop.", file=sys.stderr)
+
+        started = time.time()
+        stopped_polls = 0
+        while True:
+            state = transport_state(controls)
+            now = time.time()
+            if state == "PLAYING":
+                if not seen_playing:
+                    print("TV is PLAYING.", file=sys.stderr)
+                seen_playing = True
+                stopped_polls = 0
+            elif seen_playing and state in ("STOPPED", "NO_MEDIA_PRESENT"):
+                stopped_polls += 1
+                if stopped_polls >= 2:
+                    print("TV finished playback.", file=sys.stderr)
+                    natural_end = True
+                    break
+            elif not seen_playing and now - started > 20 and state in ("STOPPED", "NO_MEDIA_PRESENT", None):
+                print(f"TV did not start playback (state={state}).", file=sys.stderr)
+                break
+            if now - started > 6 * 3600:
+                print("Stopping after 6 hour limit.", file=sys.stderr)
+                break
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        if seen_playing:
+            stop_playback()
+    finally:
+        if seen_playing and not natural_end and not stopped["done"]:
+            stop_playback()
+        server.shutdown()
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

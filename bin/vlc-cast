@@ -1,0 +1,564 @@
+#!/usr/bin/env python3
+"""Play a direct video URL on the TV through VLC and DLNA.
+
+VLC opens the .mp4/.m3u8 (or other supported URL) and remuxes it live to
+MPEG-TS over HTTP; the TV then pulls that stream and decodes it natively.
+This avoids screen capture, so audio/video stay in sync and movie motion is
+smooth. If the source codecs are not TV-compatible, it can re-encode instead.
+"""
+import argparse
+import html
+import http.client
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+import ipaddress
+import concurrent.futures
+import urllib.parse
+import urllib.request
+
+DEFAULT_TV = os.environ.get("DLNA_TV", "")
+DLNA_FEATURES = "DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+VLC_LOG = "/tmp/vlc-cast-vlc.log"
+PID_FILE = "/tmp/vlc-cast.pid"
+
+
+def fetch_text(url, timeout=3):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def describe(location):
+    """Return (friendly_name, base_url, {service_name: control_url})."""
+    xml = fetch_text(location)
+    name_m = re.search(r"<friendlyName>(.*?)</friendlyName>", xml, re.S)
+    name = html.unescape(name_m.group(1)).strip() if name_m else location
+    base = location.rsplit("/", 1)[0]
+    controls = {}
+    for block in re.findall(r"<service\b.*?</service>", xml, re.S):
+        st = re.search(r"<serviceType>(.*?)</serviceType>", block, re.S)
+        cu = re.search(r"<controlURL>(.*?)</controlURL>", block, re.S)
+        if not (st and cu):
+            continue
+        svc = html.unescape(st.group(1)).strip()
+        m = re.search(r":service:([^:]+):\d+$", svc)
+        if m:
+            controls[m.group(1)] = urllib.parse.urljoin(base + "/", html.unescape(cu.group(1)).strip())
+    return name, base, controls
+
+
+def _local_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+
+def _scan_subnet(ports, paths, timeout=0.25):
+    """Scan the local /24 for a DLNA renderer. Returns a URL or None."""
+    try:
+        net = ipaddress.ip_network(_local_ip() + "/24", strict=False)
+    except ValueError:
+        return None
+    hosts = [str(h) for h in net.hosts()]
+
+    def check(host):
+        for port in ports:
+            for path in paths:
+                url = "http://{}:{}{}".format(host, port, path)
+                try:
+                    r = urllib.request.urlopen(url, timeout=timeout)
+                    body = r.read(4096).decode("utf-8", "replace")
+                    if "AVTransport" in body or "MediaRenderer" in body:
+                        return url
+                except Exception:
+                    pass
+        return None
+
+    found = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=128) as ex:
+        for r in ex.map(check, hosts):
+            if r and r not in found:
+                found.append(r)
+    for loc in found:
+        try:
+            name, _base, controls = describe(loc)
+            if "AVTransport" in controls:
+                print("Found DLNA renderer: {} ({})".format(name, loc), file=sys.stderr)
+                return loc
+        except Exception:
+            pass
+    return None
+
+
+def discover_tv(timeout=2.0):
+    """Find a DLNA MediaRenderer on the local network. Returns its URL or None."""
+    # Honour an explicitly configured TV URL first.
+    if DEFAULT_TV:
+        try:
+            name, _base, controls = describe(DEFAULT_TV)
+            if "AVTransport" in controls:
+                print("Using DLNA renderer from DLNA_TV: {} ({})".format(name, DEFAULT_TV), file=sys.stderr)
+                return DEFAULT_TV
+        except Exception:
+            pass
+
+    # 1. SSDP multicast discovery.
+    candidates = []
+    try:
+        msearch = (
+            "M-SEARCH * HTTP/1.1\r\n"
+            "HOST: 239.255.255.250:1900\r\n"
+            'MAN: "ssdp:discover"\r\n'
+            "MX: 2\r\n"
+            "ST: ssdp:all\r\n\r\n"
+        ).encode()
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 4)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("", 0))
+        s.settimeout(0.4)
+        end = time.time() + timeout
+        last = 0.0
+        while time.time() < end:
+            if time.time() - last > 1.0:
+                try:
+                    s.sendto(msearch, ("239.255.255.250", 1900))
+                except OSError:
+                    pass
+                last = time.time()
+            try:
+                data, _addr = s.recvfrom(8192)
+            except socket.timeout:
+                continue
+            m = re.search(r"(?im)^location:\s*(\S+)", data.decode("utf-8", "replace"))
+            if m:
+                loc = m.group(1).strip()
+                if loc not in candidates:
+                    candidates.append(loc)
+        s.close()
+    except OSError:
+        pass
+
+    for loc in candidates:
+        try:
+            name, _base, controls = describe(loc)
+            if "AVTransport" in controls:
+                print("Found DLNA renderer: {} ({})".format(name, loc), file=sys.stderr)
+                return loc
+        except Exception:
+            pass
+
+    # 2. Fast subnet scan on port 2870 (common on many TVs).
+    loc = _scan_subnet([2870], ["/dmr.xml"])
+    if loc:
+        return loc
+
+    # 3. Broader subnet scan for other DLNA devices.
+    loc = _scan_subnet([80, 49152], ["/dmr.xml", "/rootDesc.xml"])
+    if loc:
+        return loc
+
+    return None
+
+def soap_call(controls, service, action, args, timeout=8, attempts=3):
+    url = controls.get(service)
+    if not url:
+        raise RuntimeError(f"TV description contains no {service} service")
+    u = urllib.parse.urlsplit(url)
+    argxml = "".join(f"<{k}>{html.escape(str(v))}</{k}>" for k, v in args.items())
+    body = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<s:Envelope s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" '
+        'xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">'
+        f'<s:Body><u:{action} xmlns:u="urn:schemas-upnp-org:service:{service}:1">'
+        f"{argxml}</u:{action}></s:Body></s:Envelope>"
+    ).encode()
+    headers = {
+        "Content-Type": 'text/xml; charset="utf-8"',
+        "SOAPACTION": f'"urn:schemas-upnp-org:service:{service}:1#{action}"',
+        "Connection": "close",
+    }
+    last_err = None
+    for _ in range(attempts):
+        conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
+        try:
+            conn.request("POST", u.path or "/", body, headers)
+            resp = conn.getresponse()
+            text = resp.read().decode("utf-8", "replace")
+            if resp.status == 200:
+                return text
+            last_err = RuntimeError(f"{action}: HTTP {resp.status} {resp.reason}: {text[:300]}")
+            if resp.status in (500, 503):
+                time.sleep(0.6)
+                continue
+            raise last_err
+        except (OSError, http.client.HTTPException) as e:
+            last_err = e
+            time.sleep(0.6)
+        finally:
+            conn.close()
+    raise RuntimeError(f"{action} failed after {attempts} attempts: {last_err}")
+
+
+def transport_state(controls):
+    try:
+        text = soap_call(controls, "AVTransport", "GetTransportInfo", {"InstanceID": 0}, timeout=2, attempts=1)
+    except Exception:
+        return None
+    m = re.search(r"<CurrentTransportState>(.*?)</CurrentTransportState>", text)
+    return m.group(1) if m else None
+
+
+def local_ip_for(tv_host):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect((tv_host, 9))
+        return s.getsockname()[0]
+    except OSError:
+        return socket.gethostbyname(socket.gethostname())
+    finally:
+        s.close()
+
+
+def pick_port(start):
+    for port in range(start, start + 30):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("0.0.0.0", port))
+            return port
+        except OSError:
+            continue
+        finally:
+            s.close()
+    raise SystemExit(f"No free TCP port in {start}-{start + 29}")
+
+
+def build_metadata(title, url, mime):
+    return (
+        '<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
+        'xmlns:dc="http://purl.org/dc/elements/1.1/" '
+        'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" '
+        'xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/">'
+        f'<item id="1" parentID="0" restricted="1"><dc:title>{html.escape(title)}</dc:title>'
+        '<upnp:class>object.item.videoItem</upnp:class>'
+        f'<res protocolInfo="http-get:*:{mime}:{DLNA_FEATURES}">{html.escape(url)}</res>'
+        "</item></DIDL-Lite>"
+    )
+
+
+def clipboard_url():
+    try:
+        r = subprocess.run(["xclip", "-o", "-selection", "clipboard"],
+                           capture_output=True, text=True, timeout=3)
+        return r.stdout.strip()
+    except Exception:
+        return ""
+
+
+def vlc_cmd(source, port, mode, args):
+    if mode == "copy":
+        sout = f"#std{{access=http,mux=ts,dst=0.0.0.0:{port}/stream.ts}}"
+    else:
+        vmax = args.size
+        maxw, maxh = 1280, 720
+        if vmax and vmax != "native":
+            try:
+                maxw, maxh = [int(x) for x in vmax.lower().split("x", 1)]
+            except ValueError:
+                raise SystemExit("--size must be WxH (e.g. 1280x720) or native")
+        if vmax == "native":
+            size_opts = ""
+        else:
+            size_opts = f",maxwidth={maxw},maxheight={maxh}"
+        sout = (
+            f"#transcode{{vcodec=h264,vb={args.bitrate}{size_opts},"
+            f"venc=x264{{preset=ultrafast,tune=zerolatency,keyint=30,bframes=0}},"
+            "acodec=aac,ab=160,channels=2}"
+            f":std{{access=http,mux=ts,dst=0.0.0.0:{port}/stream.ts}}"
+        )
+    cmd = ["cvlc", "--no-video-title-show"]
+    if args.referrer:
+        cmd.append(f"--http-referrer={args.referrer}")
+    if args.user_agent:
+        cmd.append(f"--http-user-agent={args.user_agent}")
+    cmd += [source, "--sout", sout, "--sout-keep"]
+    return cmd
+
+
+def wait_port(proc, port, timeout=8):
+    end = time.time() + timeout
+    while True:
+        if proc.poll() is not None:
+            return False
+        s = socket.socket()
+        s.settimeout(0.2)
+        try:
+            if s.connect_ex(("127.0.0.1", port)) == 0:
+                return True
+        finally:
+            s.close()
+        if time.time() >= end:
+            return False
+        time.sleep(0.1)
+
+
+def probe_stream(port, proc, timeout=12):
+    """Check that VLC actually outputs MPEG-TS before involving the TV."""
+    end = time.time() + timeout
+    while time.time() < end:
+        if proc.poll() is not None:
+            return False, "VLC exited"
+        try:
+            s = socket.create_connection(("127.0.0.1", port), timeout=2)
+        except OSError:
+            time.sleep(0.2)
+            continue
+        s.settimeout(1.0)
+        buf = b""
+        try:
+            s.sendall(b"GET /stream.ts HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            while time.time() < end and len(buf) < 64 * 1024:
+                try:
+                    chunk = s.recv(8192)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    break
+                buf += chunk
+                hdr = buf.find(b"\r\n\r\n")
+                if hdr == -1:
+                    continue
+                body = buf[hdr + 4:]
+                if len(body) >= 376:
+                    if body[0] == 0x47 and body[188] == 0x47:
+                        return True, "ok"
+                    if body[0] == 0x47 and all(b == 0x47 for b in body[:188 * 3:188]):
+                        return True, "ok"
+                    return False, f"unexpected stream data ({body[:8]!r})"
+        except OSError as e:
+            return False, str(e)
+        finally:
+            s.close()
+        return False, "no data from VLC"
+    return False, "timed out waiting for stream data"
+
+
+def start_stream(source, port, mode, args, logf):
+    cmd = vlc_cmd(source, port, mode, args)
+    proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
+    return proc, wait_port(proc, port, timeout=8)
+
+
+def show_log(path, lines=12):
+    try:
+        content = open(path, "r", errors="replace").read().splitlines()
+        for line in [x for x in content if x.strip()][-lines:]:
+            print("  vlc:", line, file=sys.stderr)
+    except OSError:
+        pass
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Open a direct .mp4/.m3u8 URL in VLC and play it on the TV via DLNA."
+    )
+    ap.add_argument("source", nargs="?", help="direct video URL (or local file path)")
+    ap.add_argument("--clipboard", action="store_true", help="use the URL currently in the clipboard")
+    ap.add_argument("--copy", action="store_true", help="remux only (best quality, needs H.264/AAC source)")
+    ap.add_argument("--transcode", action="store_true", help="force H.264/AAC re-encoding")
+    ap.add_argument("--size", default="1280x720", help="transcode max size, WxH or native (default: 1280x720)")
+    ap.add_argument("--bitrate", type=int, default=5000, help="transcode video bitrate kbps (default: 5000)")
+    ap.add_argument("--port", type=int, default=8090, help="HTTP port to start trying (default: 8090)")
+    ap.add_argument("--tv", default="", help="TV description URL (auto-discovered by default)")
+    ap.add_argument("--referrer", default="", help="HTTP Referer for sites that require it")
+    ap.add_argument("--user-agent", default="", help="HTTP User-Agent for sites that require it")
+    ap.add_argument("--stop", action="store_true", help="stop TV playback and exit")
+    args = ap.parse_args()
+
+    if cast_config is not None:
+        cast_config.cleanup_stale_pid(PID_FILE)
+
+    location = args.tv or discover_tv()
+    if not location:
+        raise SystemExit("TV not found. Set DLNA_TV or pass --tv <url>.")
+    name, _base, controls = describe(location)
+    tv_host = urllib.parse.urlsplit(location).hostname
+    print(f"TV: {name}", file=sys.stderr)
+
+    if args.stop:
+        soap_call(controls, "AVTransport", "Stop", {"InstanceID": 0})
+        print("TV playback stopped.", file=sys.stderr)
+        return
+
+    source = args.source or (clipboard_url() if args.clipboard else "")
+    if not source:
+        ap.error("give a URL/file, or use --clipboard")
+    if args.clipboard:
+        print(f"Using clipboard URL: {source}", file=sys.stderr)
+
+    if os.path.isfile(os.path.expanduser(source)) and not args.transcode:
+        # A local MP4 can be played natively by the TV without any VLC re-stream.
+        os.execvp("dlna-cast", ["dlna-cast", os.path.expanduser(source)])
+
+    port = pick_port(args.port)
+    mode = "copy" if (args.copy or not args.transcode) else "transcode"
+    print(f"Opening in VLC: {source}", file=sys.stderr)
+    print(f"Mode: {'remux (no re-encode)' if mode == 'copy' else 'transcode to H.264/AAC'}", file=sys.stderr)
+
+    logf = open(VLC_LOG, "w")
+    proc = None
+    cast_started = False
+    natural_end = False
+    seen_playing = False
+    current_mode = mode
+
+    def stop_tv():
+        try:
+            soap_call(controls, "AVTransport", "Stop", {"InstanceID": 0}, timeout=3, attempts=1)
+            print("TV playback stopped.", file=sys.stderr, flush=True)
+        except Exception as e:
+            print(f"Could not stop TV: {e}", file=sys.stderr, flush=True)
+
+    def kill_vlc():
+        nonlocal proc
+        if proc and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    proc.kill()
+                proc.wait()
+        proc = None
+        if cast_config is not None:
+            cast_config.remove_pidfile(PID_FILE)
+
+    def cast_current():
+        nonlocal cast_started
+        cur = transport_state(controls)
+        if cur in ("PLAYING", "PAUSED_PLAYBACK", "TRANSITIONING"):
+            try:
+                soap_call(controls, "AVTransport", "Stop", {"InstanceID": 0}, timeout=5, attempts=2)
+            except Exception:
+                pass
+        url = f"http://{local_ip_for(tv_host)}:{port}/stream.ts"
+        meta = build_metadata("VLC stream", url, "video/mpeg")
+        soap_call(controls, "AVTransport", "SetAVTransportURI",
+                  {"InstanceID": 0, "CurrentURI": url, "CurrentURIMetaData": meta}, timeout=10)
+        cast_started = True
+        soap_call(controls, "AVTransport", "Play", {"InstanceID": 0, "Speed": 1}, timeout=10)
+
+    def on_signal(_sig, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGHUP, on_signal)
+
+    try:
+        while True:
+            proc, ready = start_stream(source, port, current_mode, args, logf)
+            if proc is not None and cast_config is not None:
+                cast_config.write_pidfile(PID_FILE, [proc.pid])
+            if not ready:
+                print(f"VLC failed to start ({current_mode} mode).", file=sys.stderr)
+                show_log(VLC_LOG)
+                return
+            ok, why = probe_stream(port, proc, timeout=6 if current_mode == "copy" else 14)
+            if not ok:
+                if current_mode == "copy" and not args.copy and not args.transcode:
+                    print("VLC could not remux this stream; retrying with H.264/AAC transcode...",
+                          file=sys.stderr, flush=True)
+                    kill_vlc()
+                    time.sleep(2)
+                    current_mode = "transcode"
+                    continue
+                print(f"VLC could not produce a video stream from this URL ({why}).", file=sys.stderr)
+                show_log(VLC_LOG)
+                kill_vlc()
+                return
+            cast_current()
+            print(f"Live URL: http://{local_ip_for(tv_host)}:{port}/stream.ts", file=sys.stderr)
+            print("Waiting for TV to start playback...", file=sys.stderr)
+
+            deadline = time.time() + (18 if current_mode == "copy" else 25)
+            started_playing = False
+            while time.time() < deadline:
+                st = transport_state(controls)
+                if st == "PLAYING":
+                    started_playing = True
+                    break
+                if proc.poll() is not None:
+                    break
+                time.sleep(1)
+            if started_playing:
+                break
+
+            if current_mode == "copy" and not args.copy and not args.transcode:
+                print("Remux mode was not accepted by the TV; retrying with H.264/AAC transcode...",
+                      file=sys.stderr, flush=True)
+                stop_tv()
+                kill_vlc()
+                time.sleep(2)
+                current_mode = "transcode"
+                continue
+            print(f"TV did not start playback (state={transport_state(controls)}).", file=sys.stderr)
+            show_log(VLC_LOG)
+            return
+
+        seen_playing = True
+        print("TV is PLAYING. Press Ctrl+C to stop.", file=sys.stderr)
+        started = time.time()
+        stopped_polls = 0
+        while True:
+            if proc.poll() is not None:
+                if seen_playing:
+                    print("VLC stream ended.", file=sys.stderr)
+                    natural_end = True
+                else:
+                    print("VLC stopped unexpectedly.", file=sys.stderr)
+                    show_log(VLC_LOG)
+                break
+            state = transport_state(controls)
+            now = time.time()
+            if state == "PLAYING":
+                stopped_polls = 0
+            elif state in ("STOPPED", "NO_MEDIA_PRESENT"):
+                stopped_polls += 1
+                if stopped_polls >= 2:
+                    print("TV stopped playback.", file=sys.stderr)
+                    natural_end = True
+                    break
+            if now - started > 6 * 3600:
+                print("Stopping after 6 hour limit.", file=sys.stderr)
+                break
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print("\nStopping...", file=sys.stderr)
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+    finally:
+        if cast_started and not natural_end:
+            stop_tv()
+        kill_vlc()
+        if cast_config is not None:
+            cast_config.remove_pidfile(PID_FILE)
+        logf.close()
+
+
+if __name__ == "__main__":
+    main()

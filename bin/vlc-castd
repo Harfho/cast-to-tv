@@ -1,0 +1,522 @@
+#!/usr/bin/env python3
+"""Tiny local helper for the "Cast to TV" Chrome extension.
+
+Listens on http://127.0.0.1:8765, checks a submitted stream URL for obvious
+thumbnail-only playlists, then runs ~/bin/vlc-cast (VLC -> TV over DLNA).
+"""
+import hmac
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HOST = "127.0.0.1"
+PORT = 8765
+VLC_CAST = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vlc-cast")
+CONFIG_DIR = os.path.expanduser("~/.config/vlc-castd")
+TOKEN_FILE = os.path.join(CONFIG_DIR, "token")
+DAEMON_LOG = "/tmp/vlc-castd.log"
+JOB_LOG = "/tmp/vlc-castd-job.log"
+DEFAULT_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+IMAGE_EXTS = (
+    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif", ".heic",
+    ".svg", ".ico", ".tif", ".tiff",
+)
+LOG_LOCK = threading.Lock()
+
+
+def log(msg):
+    line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg.rstrip()
+    with LOG_LOCK:
+        try:
+            with open(DAEMON_LOG, "a", encoding="utf-8", errors="replace") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+        print(line, file=sys.stderr, flush=True)
+
+
+def load_token():
+    os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
+    try:
+        tok = open(TOKEN_FILE, "r", encoding="utf-8").read().strip()
+        if len(tok) >= 20:
+            return tok
+    except OSError:
+        pass
+    tok = secrets.token_urlsafe(24)
+    fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(tok + "\n")
+    return tok
+
+
+TOKEN = load_token()
+
+
+def notify(title, text, urgency="normal"):
+    try:
+        subprocess.Popen(
+            ["notify-send", "-a", "Cast to TV", "-u", urgency, title, text],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        pass
+
+
+# --------------------------------------------------------------------------
+# Stream pre-flight check (catch the "preview storyboard" playlists)
+# --------------------------------------------------------------------------
+
+def http_get_prefix(url, page, ua, limit=400_000, timeout=7):
+    headers = {"User-Agent": ua or DEFAULT_UA, "Accept": "*/*"}
+    if page and page.startswith(("http://", "https://")):
+        headers["Referer"] = page
+        try:
+            p = urllib.parse.urlsplit(page)
+            headers["Origin"] = f"{p.scheme}://{p.netloc}"
+        except ValueError:
+            pass
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        ct = (r.headers.get("Content-Type") or "").lower()
+        data = r.read(limit)
+        return r.geturl(), ct, data
+
+
+def is_image_uri(uri):
+    path = urllib.parse.urlsplit(uri).path.lower()
+    return path.endswith(IMAGE_EXTS) or uri.lower().startswith("data:image/")
+
+
+def playlist_uris(text):
+    return [ln.strip() for ln in text.splitlines()
+            if ln.strip() and not ln.strip().startswith("#")]
+
+
+def propagate_query(base_url, target_url):
+    """Copy missing query params (e.g. token) from base URL to child URL."""
+    absu = urllib.parse.urljoin(base_url, target_url)
+    bq = urllib.parse.parse_qsl(urllib.parse.urlsplit(base_url).query, keep_blank_values=True)
+    if not bq:
+        return absu
+    tu = urllib.parse.urlsplit(absu)
+    tq = urllib.parse.parse_qsl(tu.query, keep_blank_values=True)
+    have = {k for k, _ in tq}
+    extra = [(k, v) for k, v in bq if k not in have]
+    if extra:
+        tq.extend(extra)
+        absu = urllib.parse.urlunsplit(
+            (tu.scheme, tu.netloc, tu.path, urllib.parse.urlencode(tq), tu.fragment)
+        )
+    return absu
+
+
+BAD_CODECS_RE = re.compile(r"(hev1|hvc1|av01|vp0?9|ac-3|ec-3|opus|flac|dtsc|dtsh)", re.I)
+
+
+def inspect_playlist(url, page, ua, depth=0, seen=None, info=None):
+    """Inspect a (possibly master) HLS playlist.
+
+    Returns (reject_reason or None, info). info["prefer_transcode"] is set when
+    the stream is fMP4 HLS / has separate renditions / uses codecs the TV can't
+    decode, where VLC's remux-only pipeline is known to fail.
+    """
+    if info is None:
+        info = {"prefer_transcode": False, "hls": False}
+    if seen is None:
+        seen = set()
+    if depth > 2 or url in seen:
+        return None, info
+    seen.add(url)
+    try:
+        final_url, ct, data = http_get_prefix(url, page, ua)
+    except Exception:
+        return None, info  # Let VLC try; network/TLS/auth errors aren't definitive.
+    if not data:
+        return None, info
+    if ct.startswith("image/"):
+        return "That link is an image, not a video stream.", info
+    if data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "That link is an image, not a video stream.", info
+    text = data.decode("utf-8", "replace").lstrip("\ufeff").strip()
+    if not text.startswith("#EXTM3U"):
+        return None, info
+    info["hls"] = True
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    variants = []
+    for i, ln in enumerate(lines):
+        if ln.startswith("#EXT-X-STREAM-INF"):
+            if BAD_CODECS_RE.search(ln):
+                info["prefer_transcode"] = True
+            for nxt in lines[i + 1:]:
+                if not nxt.startswith("#"):
+                    variants.append(nxt)
+                    break
+        elif ln.startswith("#EXT-X-MEDIA"):
+            up = ln.upper()
+            if "URI=" in up and ("TYPE=AUDIO" in up or "TYPE=VIDEO" in up):
+                info["prefer_transcode"] = True
+    if variants:
+        # Master playlist: inspect the first variant. If it is image-only,
+        # the whole master is a thumbnail/preview track.
+        child = propagate_query(final_url, variants[0])
+        return inspect_playlist(child, page, ua, depth + 1, seen, info)
+    if any(ln.startswith("#EXT-X-MAP") for ln in lines):
+        info["prefer_transcode"] = True
+    segs = playlist_uris(text)
+    if any(urllib.parse.urlsplit(s).path.lower().endswith(".m4s") for s in segs):
+        info["prefer_transcode"] = True
+    if segs and all(is_image_uri(s) for s in segs):
+        ext = os.path.splitext(urllib.parse.urlsplit(segs[0]).path)[1].lower()
+        return (f"That link is a thumbnail/preview playlist "
+                f"(segments are {ext or 'image'} pictures), not the movie stream."), info
+    return None, info
+
+
+def preflight(url, page, ua):
+    """Returns (ok: bool, message: str or None, info: dict)."""
+    info = {"prefer_transcode": False, "hls": False}
+    try:
+        why, info = inspect_playlist(url, page, ua, info=info)
+    except Exception as e:
+        log(f"preflight error: {e!r}")
+        why = None
+    if why:
+        return False, why, info
+    return True, None, info
+
+
+# --------------------------------------------------------------------------
+# Cast jobs
+# --------------------------------------------------------------------------
+
+class Job:
+    def __init__(self, url, page, ua):
+        self.url = url
+        self.page = page
+        self.ua = ua
+        self.state = "probing"
+        self.message = "Checking stream link…"
+        self.proc = None
+        self.stop_requested = False
+        self.thread = None
+        self.started = time.time()
+        self.mode = ""
+        self.errors = []
+
+
+CURRENT = None
+LOCK = threading.Lock()
+
+
+def set_state(job, state, message):
+    with LOCK:
+        if CURRENT is job:
+            job.state = state
+            job.message = message
+    log(f"state={state} message={message}")
+
+
+def status_obj():
+    with LOCK:
+        job = CURRENT
+        if job is None:
+            return {"ok": True, "state": "idle", "message": "Ready", "url": "", "mode": ""}
+        return {
+            "ok": True,
+            "state": job.state,
+            "message": job.message,
+            "url": job.url,
+            "mode": job.mode,
+        }
+
+
+def find_children(ppid):
+    try:
+        out = subprocess.check_output(["pgrep", "-P", str(ppid)], text=True)
+        return [int(x) for x in out.split()]
+    except Exception:
+        return []
+
+
+def force_kill_later(job, proc, delay=22):
+    time.sleep(delay)
+    if proc.poll() is not None:
+        return
+    log("job did not stop in time; killing")
+    kids = find_children(proc.pid)
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    for pid in kids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+
+
+def stop_job(job, reason="Stopped."):
+    if job is None:
+        return
+    job.stop_requested = True
+    proc = job.proc
+    if proc is not None and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGINT)
+        except Exception:
+            try:
+                proc.send_signal(signal.SIGINT)
+            except Exception:
+                pass
+        threading.Thread(target=force_kill_later, args=(job, proc), daemon=True).start()
+    set_state(job, "stopping", "Stopping…")
+
+
+def run_job(job):
+    ok, why, info = preflight(job.url, job.page, job.ua)
+    if job.stop_requested:
+        set_state(job, "idle", "Stopped.")
+        return
+    if not ok:
+        log(f"rejected stream: {why}")
+        set_state(job, "error", why)
+        notify("Cast failed", why, "critical")
+        return
+
+    cmd = [VLC_CAST, job.url]
+    if info.get("prefer_transcode"):
+        cmd.append("--transcode")
+        log("preflight: fMP4/separate renditions/non-TV codecs -> using transcode")
+    if job.page:
+        cmd += ["--referrer", job.page]
+    if job.ua:
+        cmd += ["--user-agent", job.ua]
+    set_state(job, "casting", "Starting VLC and waking the TV…")
+    log("running: " + " ".join(cmd[:2]) + (" …" if len(cmd) > 2 else ""))
+    logfile = open(JOB_LOG, "w", encoding="utf-8", errors="replace")
+    try:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, bufsize=1, errors="replace", start_new_session=True,
+            cwd="/tmp", env={**os.environ, "PYTHONUNBUFFERED": "1"},
+        )
+    except Exception as e:
+        logfile.close()
+        set_state(job, "error", f"Could not start vlc-cast: {e}")
+        notify("Cast failed", f"Could not start vlc-cast: {e}", "critical")
+        return
+
+    with LOCK:
+        job.proc = proc
+    if job.stop_requested:
+        try:
+            os.killpg(proc.pid, signal.SIGINT)
+        except Exception:
+            pass
+
+    try:
+        for raw in proc.stdout:
+            line = raw.rstrip("\n")
+            logfile.write(line + "\n")
+            logfile.flush()
+            s = line.strip()
+            if not s:
+                continue
+            if s.startswith("Mode:"):
+                job.mode = s.split(":", 1)[1].strip()
+                set_state(job, "casting", f"VLC is opening the stream ({job.mode})…")
+            elif "TV is PLAYING" in s:
+                set_state(job, "playing", "Playing on TV")
+            elif s.startswith("Opening in VLC:"):
+                pass
+            elif ("VLC failed to start" in s or "could not produce a video" in s
+                  or "TV did not start playback" in s or "VLC stopped unexpectedly" in s
+                  or "VLC stream ended" in s or "TV stopped playback" in s
+                  or "TV could not" in s or "Could not stop TV" in s):
+                job.errors.append(s)
+            elif s.startswith("Error:"):
+                job.errors.append(s)
+    except Exception as e:
+        log(f"reader error: {e!r}")
+    finally:
+        try:
+            logfile.close()
+        except Exception:
+            pass
+        rc = proc.wait()
+
+    with LOCK:
+        job.proc = None
+    if job.stop_requested:
+        set_state(job, "idle", "Stopped.")
+        return
+    if job.state == "playing" and rc == 0 and not job.errors:
+        set_state(job, "idle", "Playback ended.")
+        return
+    if job.errors:
+        msg = job.errors[-1]
+    elif rc not in (0,):
+        msg = f"vlc-cast exited with code {rc}."
+    else:
+        msg = "The stream could not be played."
+    log(f"job failed rc={rc}: {msg}")
+    set_state(job, "error", msg)
+    notify("Cast failed", msg, "critical")
+
+
+def start_cast(url, page, ua):
+    global CURRENT
+    old = None
+    with LOCK:
+        old = CURRENT
+    if old is not None and old.state not in ("idle", "error", "playing"):
+        stop_job(old, "Replaced by new cast.")
+    elif old is not None and old.state == "playing":
+        stop_job(old, "Replaced by new cast.")
+    if old is not None and old.proc is not None and old.proc.poll() is None:
+        # Give the old vlc-cast a moment to run its cleanup (stop TV).
+        end = time.time() + 6
+        while time.time() < end:
+            if old.proc.poll() is not None:
+                break
+            time.sleep(0.1)
+    job = Job(url, page, ua)
+    t = threading.Thread(target=run_job, args=(job,), daemon=True)
+    job.thread = t
+    with LOCK:
+        CURRENT = job
+    t.start()
+    return job
+
+
+def stop_current():
+    global CURRENT
+    with LOCK:
+        job = CURRENT
+    if job is None:
+        return
+    if job.state in ("idle", "error"):
+        with LOCK:
+            CURRENT = None
+        return
+    stop_job(job)
+
+
+# --------------------------------------------------------------------------
+# HTTP server
+# --------------------------------------------------------------------------
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "vlc-castd/1.0"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _cors(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Cast-Token")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+
+    def _json(self, code, obj):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self._cors()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _check_token(self, supplied):
+        return isinstance(supplied, str) and hmac.compare_digest(supplied, TOKEN)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self):
+        path = urllib.parse.urlsplit(self.path).path
+        if path in ("/status", "/health", "/"):
+            self._json(200, status_obj() if path == "/status" else {"ok": True, "daemon": "vlc-castd"})
+        else:
+            self._json(404, {"ok": False, "error": "not found"})
+
+    def do_POST(self):
+        path = urllib.parse.urlsplit(self.path).path
+        if path not in ("/cast", "/stop"):
+            self._json(404, {"ok": False, "error": "not found"})
+            return
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > 128 * 1024:
+                raise ValueError("request too large")
+            raw = self.rfile.read(n) if n else b"{}"
+            body = json.loads(raw.decode("utf-8") or "{}")
+            if not isinstance(body, dict):
+                raise ValueError("bad JSON")
+        except Exception as e:
+            self._json(400, {"ok": False, "error": f"bad request: {e}"})
+            return
+
+        supplied = body.get("token") or self.headers.get("X-Cast-Token")
+        if not self._check_token(supplied):
+            self._json(403, {"ok": False, "error": "Invalid token. Reinstall the Cast to TV extension."})
+            return
+
+        if path == "/stop":
+            stop_current()
+            self._json(200, {"ok": True, **status_obj()})
+            return
+
+        # /cast
+        url = (body.get("url") or "").strip()
+        page = (body.get("page") or "").strip()
+        ua = (body.get("user_agent") or "").strip() or DEFAULT_UA
+        try:
+            u = urllib.parse.urlsplit(url)
+            if u.scheme not in ("http", "https") or not u.netloc:
+                raise ValueError
+        except Exception:
+            self._json(400, {"ok": False, "error": "Only http(s) stream URLs can be cast."})
+            return
+        job = start_cast(url, page, ua)
+        self._json(200, {"ok": True, "state": job.state, "message": job.message})
+
+
+def main():
+    log(f"vlc-castd starting on http://{HOST}:{PORT} (token file {TOKEN_FILE})")
+    if not os.path.exists(VLC_CAST):
+        log(f"WARNING: {VLC_CAST} not found")
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    server.daemon_threads = True
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        log("shutting down")
+    finally:
+        stop_current()
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,5 @@
+# Python: standard library only. No pip install needed.
+
+# System packages (installed by install.sh):
+# Debian/Ubuntu: python3 python3-tk xserver-xephyr xfwm4 tint2 xdotool wmctrl ffmpeg vlc pulseaudio-utils x11-utils x11-xserver-utils
+# Fedora:        python3 python3-tkinter xorg-x11-server-Xephyr xfwm4 tint2 xdotool wmctrl ffmpeg vlc pulseaudio-utils xorg-x11-utils xorg-x11-server-utils

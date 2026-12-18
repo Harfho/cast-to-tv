@@ -1,0 +1,573 @@
+#!/usr/bin/env python3
+"""Run any app on a virtual screen and cast that screen to the TV.
+
+The virtual screen is an Xephyr window on your desktop. Apps that run on it
+stay off your real desktop. The tool casts the whole virtual screen, with
+sound, to the TV. Full screen inside the virtual screen fills the TV.
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+try:
+    import cast_config
+except Exception:
+    cast_config = None
+SCREEN = os.path.join(HERE, "dlna-screen")
+CONFIG_DIR = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+    "dlna-virtual",
+)
+PANEL_CONFIG = os.path.join(CONFIG_DIR, "tint2rc")
+LOG_PATH = "/tmp/dlna-virtual.log"
+
+FIELD_CODE_RE = re.compile(r"%[a-zA-Z%]")
+
+IGNORE_NAMES = {
+    "SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile",
+    "Cache", "Code Cache", "GPUCache", "ShaderCache", "GrShaderCache",
+    "startupCache", "thumbnails", "OfflineCache", "cache2",
+}
+
+
+def seed_profile(dest, sources):
+    """Copy an existing browser profile into dest once, so extensions and
+    settings are available. Skips if dest already has a profile."""
+    if os.path.isdir(os.path.join(dest, "Default")):
+        return
+    for src in sources:
+        if not os.path.isdir(src):
+            continue
+        os.makedirs(dest, exist_ok=True)
+        for name in os.listdir(src):
+            if name in IGNORE_NAMES:
+                continue
+            s = os.path.join(src, name)
+            d = os.path.join(dest, name)
+            try:
+                if os.path.isdir(s) and not os.path.islink(s):
+                    shutil.copytree(s, d, dirs_exist_ok=True,
+                                    ignore=shutil.ignore_patterns(*IGNORE_NAMES))
+                else:
+                    shutil.copy2(s, d)
+            except OSError:
+                pass
+        return
+
+
+PANEL_CONFIG_TEXT = '''panel_items = T
+panel_size = 100% 32
+panel_position = bottom center horizontal
+panel_layer = top
+autohide = 0
+
+taskbar_mode = single_desktop
+task_icon = 1
+task_text = 1
+task_maximum_size = 240 32
+
+mouse_left = toggle_iconify
+mouse_middle = none
+mouse_right = none
+'''
+
+
+def ensure_panel_config():
+    """Write the taskbar config, so minimized windows can be restored."""
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    with open(PANEL_CONFIG, "w", encoding="utf-8") as f:
+        f.write(PANEL_CONFIG_TEXT)
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def app_dirs():
+    data_home = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    return [
+        os.path.join(data_home, "applications"),
+        os.path.join(data_home, "flatpak/exports/share/applications"),
+        "/usr/local/share/applications",
+        "/var/lib/flatpak/exports/share/applications",
+        "/usr/share/applications",
+    ]
+
+
+def parse_desktop(path):
+    name = None
+    exec_line = None
+    typ = None
+    no_display = False
+    terminal = False
+    in_entry = False
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("["):
+                    in_entry = line == "[Desktop Entry]"
+                    continue
+                if not in_entry or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                value = value.strip()
+                if key == "Name" and name is None:
+                    name = value
+                elif key == "Exec" and exec_line is None:
+                    exec_line = value
+                elif key == "Type":
+                    typ = value
+                elif key == "NoDisplay":
+                    no_display = value.lower() == "true"
+                elif key == "Terminal":
+                    terminal = value.lower() == "true"
+    except OSError:
+        return None
+    if typ != "Application" or no_display or terminal or not name or not exec_line:
+        return None
+    return name, exec_line
+
+
+def list_apps():
+    """Return a sorted list of (name, exec) for installed desktop apps."""
+    seen = {}
+    for folder in app_dirs():
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            continue
+        for fn in names:
+            if not fn.endswith(".desktop"):
+                continue
+            item = parse_desktop(os.path.join(folder, fn))
+            if item and item[0].lower() not in seen:
+                seen[item[0].lower()] = item
+    return sorted(seen.values(), key=lambda x: x[0].lower())
+
+
+def resolve_app(query):
+    """Match a desktop app name or command name. Return (name, exec) or None."""
+    q = query.strip().lower()
+    if not q:
+        return None
+    apps = list_apps()
+    for name, exec_line in apps:
+        if name.lower() == q:
+            return name, exec_line
+    first = q.split()[0]
+    if first.endswith(".desktop"):
+        first = first[:-8]
+    for name, exec_line in apps:
+        exe = os.path.basename(first_word(exec_line)).lower()
+        if exe and exe == first:
+            return name, exec_line
+    return None
+
+
+def first_word(exec_line):
+    try:
+        parts = shlex.split(exec_line)
+    except ValueError:
+        parts = exec_line.split()
+    return parts[0] if parts else ""
+
+
+def build_app_argv(query, arg, normal_profile=False):
+    found = resolve_app(query)
+    if found:
+        exec_line = found[1]
+        try:
+            parts = shlex.split(exec_line)
+        except ValueError:
+            parts = exec_line.split()
+    else:
+        try:
+            parts = shlex.split(query)
+        except ValueError as e:
+            raise SystemExit(f"Bad app command: {e}")
+    if not parts:
+        raise SystemExit("Empty app command.")
+    cleaned = []
+    for part in parts:
+        if FIELD_CODE_RE.fullmatch(part):
+            continue
+        part = part.replace("%%", "\0").replace("%c", "").replace("%k", "").replace("%i", "")
+        part = part.replace("\0", "%").strip()
+        if not part or re.fullmatch(r"@@[a-zA-Z]?", part):
+            continue
+        cleaned.append(part)
+    parts = cleaned
+    is_flatpak = os.path.basename(parts[0]).lower() == "flatpak"
+    if is_flatpak and "--file-forwarding" in parts:
+        parts.remove("--file-forwarding")
+    exe = os.path.basename(parts[0]).lower()
+    chrome_like = {
+        "google-chrome", "google-chrome-stable", "chrome",
+        "chromium", "chromium-browser", "brave-browser",
+    }
+    profile_kind = None
+    if not normal_profile:
+        if exe in chrome_like:
+            profile_kind = "chrome"
+        elif is_flatpak and re.search(r"chrom(ium|e)", " ".join(parts).lower()):
+            profile_kind = "ungoogled-chromium"
+    if profile_kind:
+        profile = os.path.join(CONFIG_DIR, profile_kind)
+        os.makedirs(profile, exist_ok=True)
+        if profile_kind == "chrome":
+            sources = [
+                os.path.expanduser("~/.config/google-chrome"),
+                os.path.expanduser("~/.config/chromium"),
+                os.path.expanduser("~/.config/BraveSoftware/Brave-Browser"),
+            ]
+        else:
+            sources = [
+                os.path.expanduser("~/.var/app/io.github.ungoogled_software.ungoogled_chromium/config/chromium"),
+                os.path.expanduser("~/.config/chromium"),
+            ]
+        seed_profile(profile, sources)
+        parts += [
+            f"--user-data-dir={profile}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--password-store=basic",
+            "--disable-session-crashed-bubble",
+            "--hide-crash-restore-bubble",
+            "--start-maximized",
+        ]
+    elif exe in ("firefox", "firefox-esr") and not normal_profile:
+        profile = os.path.join(CONFIG_DIR, "firefox")
+        os.makedirs(profile, exist_ok=True)
+        ff_root = os.path.expanduser("~/.mozilla/firefox")
+        ff_sources = []
+        try:
+            for name in os.listdir(ff_root):
+                if ".default" in name:
+                    ff_sources.append(os.path.join(ff_root, name))
+        except OSError:
+            pass
+        seed_profile(profile, ff_sources)
+        parts = [parts[0], "--no-remote", "--profile", profile] + parts[1:]
+    if arg:
+        parts.append(arg)
+    return parts
+
+
+def pick_display():
+    for n in range(50, 120):
+        if not os.path.exists(f"/tmp/.X11-unix/X{n}") and not os.path.exists(f"/tmp/.X{n}-lock"):
+            return f":{n}"
+    raise SystemExit("No free X display found.")
+
+
+def parse_size(text):
+    try:
+        w, h = [int(v) for v in text.lower().split("x", 1)]
+        if w < 320 or h < 200 or w > 3840 or h > 2160:
+            raise ValueError
+        return w, h
+    except ValueError:
+        raise SystemExit("--size needs WxH, for example 1280x720.")
+
+
+def stop_proc(proc, sig=signal.SIGTERM, wait=2.0):
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, sig)
+    except OSError:
+        try:
+            proc.send_signal(sig)
+        except OSError:
+            return
+    try:
+        proc.wait(timeout=wait)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Run any app on a virtual screen and cast that screen to the TV."
+    )
+    ap.add_argument("--size", default="1280x720", metavar="WxH",
+                    help="virtual screen size (default: 1280x720)")
+    ap.add_argument("--app", metavar="NAME_OR_CMD",
+                    help="app to start on the virtual screen (desktop name or command)")
+    ap.add_argument("--arg", metavar="URL_OR_FILE",
+                    help="URL or file to give to the app")
+    ap.add_argument("--no-cast", action="store_true",
+                    help="open the virtual screen only, do not cast")
+    ap.add_argument("--no-audio", action="store_true",
+                    help="do not capture the system sound")
+    ap.add_argument("--tv", default="", help="TV description URL (auto-discovered by default)")
+    ap.add_argument("--normal-profile", action="store_true",
+                    help="use the browser's normal profile instead of a separate one")
+    ap.add_argument("--bitrate", type=int, default=0,
+                    help="video bitrate in kbps (default: 4500)")
+    ap.add_argument("--fps", type=int, default=0,
+                    help="capture frame rate (default: 30)")
+    ap.add_argument("--auto-quality", action="store_true",
+                    help="pick bitrate from virtual screen size")
+    ap.add_argument("--audio-delay", type=int, default=0, metavar="MS",
+                    help="audio delay in ms")
+    ap.add_argument("--low-latency", action="store_true",
+                    help="reduce buffering")
+    ap.add_argument("--hw", dest="hw", action="store_true", default=True,
+                    help="use hardware H.264 encoding when available (default)")
+    ap.add_argument("--no-hw", dest="hw", action="store_false",
+                    help="force software H.264 encoding")
+    ap.add_argument("--list-apps", action="store_true",
+                    help="print installed apps as JSON and exit")
+    ap.add_argument("--profile", metavar="NAME", help="load settings from a named profile")
+    ap.add_argument("--save-profile", metavar="NAME", help="save current settings as a named profile")
+    ap.add_argument("--list-profiles", action="store_true", help="list saved profiles and exit")
+    args = ap.parse_args()
+
+    if args.list_apps:
+        print(json.dumps(list_apps()))
+        return
+
+    if args.list_profiles:
+        print("Profiles:", file=sys.stderr)
+        for n in (cast_config.list_profiles() if cast_config else []):
+            print("  " + n, file=sys.stderr)
+        return
+
+    if args.profile and cast_config:
+        prof = cast_config.get_profile(args.profile)
+        if not prof:
+            raise SystemExit(f"Profile not found: {args.profile}")
+        if args.size == "1280x720" and prof.get("size"):
+            args.size = prof["size"]
+        if not args.app and prof.get("app"):
+            args.app = prof["app"]
+        if not args.normal_profile and prof.get("normal_profile"):
+            args.normal_profile = prof["normal_profile"]
+        if args.bitrate == 0 and prof.get("bitrate"):
+            args.bitrate = prof["bitrate"]
+        if args.fps == 0 and prof.get("fps"):
+            args.fps = prof["fps"]
+        if not args.auto_quality and prof.get("auto_quality"):
+            args.auto_quality = prof["auto_quality"]
+        if args.audio_delay == 0 and prof.get("audio_delay"):
+            args.audio_delay = prof["audio_delay"]
+        if not args.low_latency and prof.get("low_latency"):
+            args.low_latency = prof["low_latency"]
+        if not args.hw and prof.get("hw"):
+            args.hw = prof["hw"]
+        if not args.no_cast and prof.get("no_cast"):
+            args.no_cast = prof["no_cast"]
+        if not args.no_audio and prof.get("no_audio"):
+            args.no_audio = prof["no_audio"]
+
+    if args.save_profile and cast_config:
+        cast_config.set_profile(args.save_profile, {
+            "size": args.size,
+            "app": args.app,
+            "normal_profile": args.normal_profile,
+            "bitrate": args.bitrate,
+            "fps": args.fps,
+            "auto_quality": args.auto_quality,
+            "audio_delay": args.audio_delay,
+            "low_latency": args.low_latency,
+            "hw": args.hw,
+            "no_cast": args.no_cast,
+            "no_audio": args.no_audio,
+        })
+        print(f"Saved profile: {args.save_profile}", file=sys.stderr)
+        return
+
+    if not os.path.exists(SCREEN):
+        raise SystemExit("dlna-virtual needs dlna-screen in the same folder.")
+    if not shutil.which("Xephyr"):
+        raise SystemExit("Xephyr is not installed.")
+    if not shutil.which("xfwm4"):
+        raise SystemExit("xfwm4 is not installed.")
+    if not shutil.which("ffmpeg"):
+        raise SystemExit("ffmpeg is not installed.")
+
+    if not args.no_cast and not args.tv:
+        check = subprocess.run(
+            [SCREEN, "--caps"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        if check.returncode != 0:
+            raise SystemExit("TV not found. Set DLNA_TV or pass --tv <url>.")
+
+    w, h = parse_size(args.size)
+    display = pick_display()
+    host_display = os.environ.get("DISPLAY") or ":0"
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    logf = open(LOG_PATH, "a")
+    logf.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} virtual {display} {w}x{h} ---\n")
+    logf.flush()
+
+    xephyr = None
+    wm = None
+    panel = None
+    cast = None
+    app_procs = []
+
+    def on_signal(_sig, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGHUP, on_signal)
+
+    try:
+        env_host = {**os.environ, "DISPLAY": host_display}
+        xephyr = subprocess.Popen(
+            ["Xephyr", display, "-screen", f"{w}x{h}", "-title", "TV Screen",
+             "-noreset", "-no-host-grab", "-br"],
+            env=env_host, stdout=logf, stderr=logf, start_new_session=True,
+        )
+        end = time.time() + 8
+        ready = False
+        while time.time() < end:
+            if xephyr.poll() is not None:
+                break
+            r = subprocess.run(["xdpyinfo", "-display", display],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if r.returncode == 0:
+                ready = True
+                break
+            time.sleep(0.15)
+        if not ready:
+            raise SystemExit("Could not start the virtual screen. See " + LOG_PATH)
+
+        env_virt = {**os.environ, "DISPLAY": display}
+        wm = subprocess.Popen(
+            ["xfwm4", "--compositor=off"],
+            env=env_virt, stdout=logf, stderr=logf, start_new_session=True,
+        )
+        time.sleep(0.4)
+        try:
+            subprocess.run(["wmctrl", "-n", "1"], env=env_virt,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+
+        ensure_panel_config()
+        log("Virtual screen %s (%dx%d) is open in the 'TV Screen' window." % (display, w, h))
+        if shutil.which("tint2"):
+            panel = subprocess.Popen(
+                ["tint2", "-c", PANEL_CONFIG],
+                env=env_virt, stdout=logf, stderr=logf, start_new_session=True,
+            )
+            time.sleep(0.5)
+            log("Taskbar is at the bottom. If a window is minimized, click it there or press Alt+Tab.")
+        else:
+            log("If a window is minimized, press Alt+Tab inside the 'TV Screen' window to restore it.")
+        if args.app:
+            argv = build_app_argv(args.app, args.arg, args.normal_profile)
+            if args.normal_profile:
+                log("Using the normal browser profile. Close other browser windows first if it does not appear.")
+            log("Starting app: " + " ".join(argv))
+            app_procs.append(subprocess.Popen(
+                argv, env=env_virt, stdout=logf, stderr=logf,
+                stdin=subprocess.DEVNULL, start_new_session=True,
+            ))
+        else:
+            log(f"Inside the window, press Alt+F2 to open the app finder, "
+                f"or run: DISPLAY={display} <app>")
+
+        if not args.no_cast:
+            cast_cmd = [SCREEN]
+            if args.tv:
+                cast_cmd += ["--tv", args.tv]
+            if not args.no_audio:
+                cast_cmd.append("--audio")
+            if args.bitrate:
+                cast_cmd += ["--bitrate", str(args.bitrate)]
+            if args.fps:
+                cast_cmd += ["--fps", str(args.fps)]
+            if args.auto_quality:
+                cast_cmd.append("--auto-quality")
+            if args.audio_delay:
+                cast_cmd += ["--audio-delay", str(args.audio_delay)]
+            if args.low_latency:
+                cast_cmd.append("--low-latency")
+            if args.hw:
+                cast_cmd.append("--hw")
+            else:
+                cast_cmd.append("--no-hw")
+            cast = subprocess.Popen(cast_cmd, env=env_virt)
+            while True:
+                if xephyr.poll() is not None:
+                    log("Virtual screen closed.")
+                    break
+                if cast.poll() is not None:
+                    log(f"Cast ended (code {cast.returncode}).")
+                    break
+                for p in list(app_procs):
+                    if p.poll() is not None:
+                        app_procs.remove(p)
+                time.sleep(0.3)
+        else:
+            log("Casting is off. Close the TV Screen window or press Ctrl+C to quit.")
+            while xephyr.poll() is None:
+                for p in list(app_procs):
+                    if p.poll() is not None:
+                        app_procs.remove(p)
+                time.sleep(0.3)
+    except KeyboardInterrupt:
+        log("Stopping...")
+    except SystemExit as e:
+        if str(e):
+            log(str(e))
+    finally:
+        if cast is not None and cast.poll() is None:
+            try:
+                cast.send_signal(signal.SIGINT)
+            except OSError:
+                pass
+            try:
+                cast.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                cast.terminate()
+                try:
+                    cast.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    cast.kill()
+                    try:
+                        cast.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        pass
+        for p in app_procs:
+            stop_proc(p)
+        stop_proc(panel)
+        stop_proc(wm)
+        # Xephyr ignores SIGTERM; kill it directly.
+        stop_proc(xephyr, sig=signal.SIGKILL, wait=1.0)
+        try:
+            logf.close()
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    main()

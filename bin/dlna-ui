@@ -1,0 +1,765 @@
+#!/usr/bin/env python3
+"""Simple desktop UI for casting files, windows, and the screen to the TV."""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import queue
+import signal
+import subprocess
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+CAST = os.path.join(HERE, "dlna-cast")
+SCREEN = os.path.join(HERE, "dlna-screen")
+VIRTUAL = os.path.join(HERE, "dlna-virtual")
+APP_TITLE = "Cast to TV"
+SETTINGS_FILE = os.path.expanduser("~/.config/cast-to-tv/ui.json")
+
+_cast_mod = None
+
+
+def load_cast_helpers():
+    global _cast_mod
+    if _cast_mod is None:
+        loader = importlib.machinery.SourceFileLoader("dlna_cast_helpers", CAST)
+        spec = importlib.util.spec_from_loader("dlna_cast_helpers", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        _cast_mod = mod
+    return _cast_mod
+
+
+class CastUI:
+    def __init__(self, root):
+        self.root = root
+        root.title(APP_TITLE)
+        root.geometry("720x760")
+        root.minsize(640, 620)
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        self.proc = None
+        self.reader = None
+        self.restart_pending = False
+        self.windows = []
+        self.apps = []
+        self.q = queue.Queue()
+        tv_row = ttk.Frame(root)
+        tv_row.pack(fill="x", padx=14, pady=(12, 6))
+        self.tv_var = tk.StringVar(value="TV: searching...")
+        ttk.Label(tv_row, textvariable=self.tv_var, font=("", 12, "bold")).pack(
+            side="left")
+        ttk.Button(tv_row, text="Refresh TV", command=self.load_tv).pack(
+            side="left", padx=(8, 0))
+
+        profile_row = ttk.Frame(root)
+        profile_row.pack(fill="x", padx=14, pady=(0, 6))
+        ttk.Label(profile_row, text="Profile:").pack(side="left")
+        self.profile_var = tk.StringVar()
+        self.profile_combo = ttk.Combobox(profile_row, textvariable=self.profile_var,
+                                         width=24, state="readonly")
+        self.profile_combo.pack(side="left", padx=(6, 8))
+        ttk.Button(profile_row, text="Save as...", command=self.save_profile).pack(
+            side="left")
+        self.refresh_profiles()
+
+        self.notebook = ttk.Notebook(root)
+        self.notebook.pack(fill="both", expand=True, padx=14)
+
+        self.file_tab = ttk.Frame(self.notebook, padding=12)
+        self.window_tab = ttk.Frame(self.notebook, padding=12)
+        self.screen_tab = ttk.Frame(self.notebook, padding=12)
+        self.virtual_tab = ttk.Frame(self.notebook, padding=12)
+        self.notebook.add(self.file_tab, text="File")
+        self.notebook.add(self.window_tab, text="Window")
+        self.notebook.add(self.screen_tab, text="Screen")
+        self.notebook.add(self.virtual_tab, text="Virtual")
+        self._build_file_tab()
+        self._build_window_tab()
+        self._build_screen_tab()
+        self._build_virtual_tab()
+
+        buttons = ttk.Frame(root)
+        buttons.pack(fill="x", padx=14, pady=(10, 4))
+        self.cast_btn = ttk.Button(buttons, text="Cast to TV", command=self.start_cast)
+        self.cast_btn.pack(side="left")
+        self.stop_btn = ttk.Button(buttons, text="Stop", command=self.stop_cast,
+                                   state="disabled")
+        self.stop_btn.pack(side="left", padx=(8, 0))
+        self.restart_btn = ttk.Button(buttons, text="Restart",
+                                      command=self.restart_cast, state="disabled")
+        self.restart_btn.pack(side="left", padx=(8, 0))
+
+        self.status_var = tk.StringVar(value="Status: Ready")
+        ttk.Label(root, textvariable=self.status_var).pack(anchor="w", padx=14)
+
+        self.log = scrolledtext.ScrolledText(root, height=6, state="disabled",
+                                             wrap="word")
+        self.log.pack(fill="both", expand=True, padx=14, pady=(4, 12))
+
+        self._setting_vars = [
+            "file_var", "window_var", "hide_var", "window_audio_var",
+            "window_fps_var", "window_bitrate_var", "window_size_var",
+            "follow_var", "window_hw_var", "screen_mode", "region_var",
+            "screen_audio_var", "screen_auto_var", "screen_low_latency_var",
+            "screen_hw_var", "screen_fps_var", "screen_bitrate_var",
+            "screen_audio_delay_var", "app_var", "app_arg_var", "vsize_var",
+            "virtual_audio_var", "normal_profile_var", "virtual_auto_var",
+            "virtual_low_latency_var", "virtual_hw_var", "virtual_fps_var",
+            "virtual_bitrate_var", "virtual_audio_delay_var", "profile_var",
+        ]
+        self.load_settings()
+
+        self.refresh_windows()
+        self.load_apps()
+        self.load_tv()
+        self.root.after(80, self._poll)
+
+    def _build_file_tab(self):
+        ttk.Label(self.file_tab, text="Video or audio file:").pack(anchor="w")
+        row = ttk.Frame(self.file_tab)
+        row.pack(fill="x", pady=(6, 0))
+        self.file_var = tk.StringVar()
+        ttk.Entry(row, textvariable=self.file_var).pack(
+            side="left", fill="x", expand=True)
+        ttk.Button(row, text="Browse...", command=self.browse_file).pack(
+            side="left", padx=(8, 0))
+
+    def _build_window_tab(self):
+        ttk.Label(self.window_tab, text="Window to share:").pack(anchor="w")
+        row = ttk.Frame(self.window_tab)
+        row.pack(fill="x", pady=(6, 8))
+        self.window_var = tk.StringVar()
+        self.window_combo = ttk.Combobox(row, textvariable=self.window_var,
+                                         state="readonly", width=52)
+        self.window_combo.pack(side="left", fill="x", expand=True)
+        self.refresh_btn = ttk.Button(row, text="Refresh",
+                                      command=self.refresh_windows)
+        self.refresh_btn.pack(side="left", padx=(8, 0))
+
+        self.hide_var = tk.BooleanVar(value=True)
+        self.window_audio_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(self.window_tab, text="Hide window while sharing",
+                        variable=self.hide_var).pack(anchor="w", pady=2)
+        ttk.Checkbutton(self.window_tab, text="Play window sound",
+                        variable=self.window_audio_var).pack(anchor="w", pady=2)
+
+        row = ttk.Frame(self.window_tab)
+        row.pack(anchor="w", pady=(8, 2))
+        ttk.Label(row, text="Frame rate:").pack(side="left")
+        self.window_fps_var = tk.StringVar(value="25")
+        ttk.Entry(row, textvariable=self.window_fps_var, width=6).pack(
+            side="left", padx=(6, 12))
+        ttk.Label(row, text="Bitrate (kbps):").pack(side="left")
+        self.window_bitrate_var = tk.StringVar(value="4500")
+        ttk.Entry(row, textvariable=self.window_bitrate_var, width=8).pack(
+            side="left", padx=(6, 12))
+        ttk.Label(row, text="Output size:").pack(side="left")
+        self.window_size_var = tk.StringVar(value="1280x720")
+        ttk.Combobox(row, textvariable=self.window_size_var, width=12,
+                     values=("1280x720", "1920x1080", "960x540", "native")).pack(
+            side="left", padx=(6, 0))
+
+        self.follow_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(self.window_tab, text="Follow window if it closes",
+                        variable=self.follow_var).pack(anchor="w", pady=(8, 2))
+        self.window_hw_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(self.window_tab, text="Use hardware encoding",
+                        variable=self.window_hw_var).pack(anchor="w", pady=2)
+
+    def _build_screen_tab(self):
+        self.screen_mode = tk.StringVar(value="full")
+        ttk.Radiobutton(self.screen_tab, text="Full screen",
+                        variable=self.screen_mode, value="full",
+                        command=self._toggle_region).pack(anchor="w", pady=2)
+        row = ttk.Frame(self.screen_tab)
+        row.pack(anchor="w", pady=2)
+        ttk.Radiobutton(row, text="Region:", variable=self.screen_mode,
+                        value="region", command=self._toggle_region).pack(side="left")
+        self.region_var = tk.StringVar()
+        self.region_entry = ttk.Entry(row, textvariable=self.region_var, width=22,
+                                      state="disabled")
+        self.region_entry.pack(side="left", padx=(6, 6))
+        ttk.Label(row, text="X,Y,W,H").pack(side="left")
+        self.screen_audio_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(self.screen_tab, text="Include system sound",
+                        variable=self.screen_audio_var).pack(anchor="w", pady=(10, 2))
+        self.screen_auto_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(self.screen_tab, text="Auto quality",
+                        variable=self.screen_auto_var).pack(anchor="w", pady=2)
+        self.screen_low_latency_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(self.screen_tab, text="Low latency",
+                        variable=self.screen_low_latency_var).pack(anchor="w", pady=2)
+        self.screen_hw_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(self.screen_tab, text="Use hardware encoding",
+                        variable=self.screen_hw_var).pack(anchor="w", pady=2)
+
+        row = ttk.Frame(self.screen_tab)
+        row.pack(anchor="w", pady=(8, 2))
+        ttk.Label(row, text="Frame rate:").pack(side="left")
+        self.screen_fps_var = tk.StringVar(value="30")
+        ttk.Combobox(row, textvariable=self.screen_fps_var, width=6,
+                     values=("15", "24", "30")).pack(side="left", padx=(6, 12))
+        ttk.Label(row, text="Bitrate (kbps):").pack(side="left")
+        self.screen_bitrate_var = tk.StringVar(value="4500")
+        ttk.Entry(row, textvariable=self.screen_bitrate_var, width=8).pack(
+            side="left", padx=(6, 12))
+        ttk.Label(row, text="Audio delay (ms):").pack(side="left")
+        self.screen_audio_delay_var = tk.StringVar(value="0")
+        ttk.Entry(row, textvariable=self.screen_audio_delay_var, width=8).pack(
+            side="left", padx=(6, 0))
+
+    def _build_virtual_tab(self):
+        ttk.Label(self.virtual_tab,
+                  text="App to run on the virtual screen:").pack(anchor="w")
+        self.app_var = tk.StringVar()
+        self.app_combo = ttk.Combobox(self.virtual_tab, textvariable=self.app_var,
+                                      width=52)
+        self.app_combo.pack(anchor="w", fill="x", pady=(6, 2))
+        ttk.Label(self.virtual_tab,
+                  text="Type a name or command, or pick from the list.").pack(anchor="w")
+
+        ttk.Label(self.virtual_tab,
+                  text="URL or file for the app (optional):").pack(anchor="w", pady=(10, 0))
+        self.app_arg_var = tk.StringVar()
+        ttk.Entry(self.virtual_tab, textvariable=self.app_arg_var).pack(
+            fill="x", pady=(6, 10))
+
+        row = ttk.Frame(self.virtual_tab)
+        row.pack(anchor="w")
+        ttk.Label(row, text="Virtual screen size:").pack(side="left")
+        self.vsize_var = tk.StringVar(value="1280x720")
+        ttk.Combobox(row, textvariable=self.vsize_var, width=12,
+                     values=("1280x720", "1920x1080", "960x540")).pack(
+            side="left", padx=(8, 0))
+        self.virtual_audio_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(self.virtual_tab, text="Include system sound",
+                        variable=self.virtual_audio_var).pack(anchor="w", pady=(10, 2))
+        self.normal_profile_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            self.virtual_tab,
+            text="Use normal browser profile (close other browser windows first)",
+            variable=self.normal_profile_var,
+        ).pack(anchor="w", pady=2)
+        self.virtual_auto_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(self.virtual_tab, text="Auto quality",
+                        variable=self.virtual_auto_var).pack(anchor="w", pady=2)
+        self.virtual_low_latency_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(self.virtual_tab, text="Low latency",
+                        variable=self.virtual_low_latency_var).pack(anchor="w", pady=2)
+        self.virtual_hw_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(self.virtual_tab, text="Use hardware encoding",
+                        variable=self.virtual_hw_var).pack(anchor="w", pady=2)
+
+        row = ttk.Frame(self.virtual_tab)
+        row.pack(anchor="w", pady=(8, 2))
+        ttk.Label(row, text="Frame rate:").pack(side="left")
+        self.virtual_fps_var = tk.StringVar(value="30")
+        ttk.Combobox(row, textvariable=self.virtual_fps_var, width=6,
+                     values=("15", "24", "30")).pack(side="left", padx=(6, 12))
+        ttk.Label(row, text="Bitrate (kbps):").pack(side="left")
+        self.virtual_bitrate_var = tk.StringVar(value="4500")
+        ttk.Entry(row, textvariable=self.virtual_bitrate_var, width=8).pack(
+            side="left", padx=(6, 12))
+        ttk.Label(row, text="Audio delay (ms):").pack(side="left")
+        self.virtual_audio_delay_var = tk.StringVar(value="0")
+        ttk.Entry(row, textvariable=self.virtual_audio_delay_var, width=8).pack(
+            side="left", padx=(6, 0))
+
+        ttk.Label(
+            self.virtual_tab,
+            wraplength=620, justify="left",
+            text="A 'TV Screen' window opens on your desktop. Run the app inside it "
+                 "and make the movie full screen there. Stop closes the window.",
+        ).pack(anchor="w", pady=(12, 0))
+        ttk.Label(
+            self.virtual_tab,
+            wraplength=620, justify="left",
+            text="A taskbar is at the bottom of the virtual screen. If a window is "
+                 "minimized, click it there or press Alt+Tab.",
+        ).pack(anchor="w", pady=(4, 0))
+
+    def load_apps(self):
+        threading.Thread(target=self._load_apps, daemon=True).start()
+
+    def _load_apps(self):
+        try:
+            out = subprocess.check_output([VIRTUAL, "--list-apps"],
+                                          text=True, timeout=10)
+            rows = json.loads(out)
+            self.q.put(("apps", [name for name, _exec in rows]))
+        except Exception as e:
+            self.q.put(("log", f"App list error: {e}"))
+
+    def load_tv(self):
+        threading.Thread(target=self._load_tv, daemon=True).start()
+
+    def _load_tv(self):
+        try:
+            mod = load_cast_helpers()
+            loc = mod.discover_tv(timeout=1.0)
+            if loc:
+                name, _base, _controls = mod.describe(loc)
+                self.q.put(("tv", f"TV: {name}"))
+            else:
+                self.q.put(("tv", "TV: not found"))
+        except Exception:
+            self.q.put(("tv", "TV: unknown"))
+
+    def _set_apps(self, names):
+        self.apps = names
+        self.app_combo.config(values=names)
+
+    def _toggle_region(self):
+        state = "normal" if self.screen_mode.get() == "region" else "disabled"
+        self.region_entry.config(state=state)
+
+    def browse_file(self):
+        path = filedialog.askopenfilename(
+            parent=self.root, title="Choose a file to cast",
+            filetypes=[
+                ("Video and audio",
+                 "*.mp4 *.mkv *.avi *.mov *.m4v *.webm *.ts *.m2ts "
+                 "*.mp3 *.flac *.wav *.aac *.ogg"),
+                ("All files", "*.*"),
+            ],
+        )
+        if path:
+            self.file_var.set(path)
+
+    def refresh_windows(self):
+        self.window_combo.set("Loading...")
+        self.refresh_btn.config(state="disabled")
+        threading.Thread(target=self._load_windows, daemon=True).start()
+
+    def _load_windows(self):
+        try:
+            mod = load_cast_helpers()
+            ids = mod.find_window_ids("")
+            rows = []
+            for wid in ids:
+                title = mod.window_title(wid)
+                if title and title != APP_TITLE:
+                    rows.append((wid, title))
+            rows.sort(key=lambda item: item[1].lower())
+            self.q.put(("windows", rows))
+        except Exception as e:
+            self.q.put(("windows_error", str(e)))
+
+    def _set_windows(self, rows):
+        counts = {}
+        for _wid, title in rows:
+            counts[title] = counts.get(title, 0) + 1
+        self.windows = []
+        for wid, title in rows:
+            label = title if counts[title] == 1 else f"{title}  [id {wid}]"
+            self.windows.append((label, wid))
+        labels = [label for label, _wid in self.windows]
+        self.window_combo.config(values=labels)
+        if labels:
+            if self.window_var.get() not in labels:
+                self.window_var.set(labels[0])
+        else:
+            self.window_var.set("")
+        self.refresh_btn.config(state="normal")
+
+    def set_status(self, text):
+        self.status_var.set(f"Status: {text}")
+
+    def append_log(self, line):
+        self.log.config(state="normal")
+        self.log.insert("end", line + "\n")
+        lines = int(self.log.index("end-1c").split(".")[0])
+        if lines > 500:
+            self.log.delete("1.0", f"{lines - 500}.0")
+        self.log.see("end")
+        self.log.config(state="disabled")
+
+    def _file_cmd(self):
+        path = self.file_var.get().strip()
+        if not path:
+            messagebox.showinfo(APP_TITLE, "Choose a file first.", parent=self.root)
+            return None
+        if not os.path.isfile(path):
+            messagebox.showerror(APP_TITLE, f"File not found:\n{path}",
+                                 parent=self.root)
+            return None
+        return [CAST, "--", path]
+
+    def _window_cmd(self):
+        label = self.window_var.get()
+        wid = None
+        for name, value in self.windows:
+            if name == label:
+                wid = value
+                break
+        if wid is None:
+            messagebox.showinfo(APP_TITLE, "Pick a window first.", parent=self.root)
+            return None
+        try:
+            fps = int(self.window_fps_var.get().strip())
+            bitrate = int(self.window_bitrate_var.get().strip())
+        except ValueError:
+            messagebox.showerror(APP_TITLE, "Frame rate and bitrate must be numbers.",
+                                 parent=self.root)
+            return None
+
+        if self.follow_var.get():
+            try:
+                mod = load_cast_helpers()
+                title = mod.window_title(wid)
+            except Exception as e:
+                messagebox.showerror(APP_TITLE, f"Could not get window title:\n{e}",
+                                     parent=self.root)
+                return None
+            cmd = [SCREEN, "--window-title", title, "--follow"]
+            if not self.hide_var.get():
+                cmd.append("--show")
+            if self.window_audio_var.get():
+                cmd.append("--audio")
+            if fps > 0:
+                cmd += ["--fps", str(fps)]
+            if bitrate > 0:
+                cmd += ["--bitrate", str(bitrate)]
+            if self.window_hw_var.get():
+                cmd.append("--hw")
+            else:
+                cmd.append("--no-hw")
+            return cmd
+
+        cmd = [CAST, "--window-id", str(wid)]
+        if not self.hide_var.get():
+            cmd.append("--show")
+        if not self.window_audio_var.get():
+            cmd.append("--no-audio")
+        if fps > 0:
+            cmd += ["--fps", str(fps)]
+        if bitrate > 0:
+            cmd += ["--bitrate", str(bitrate)]
+        if self.window_hw_var.get():
+            cmd.append("--hw")
+        else:
+            cmd.append("--no-hw")
+        size = self.window_size_var.get().strip()
+        if size:
+            cmd += ["--size", size]
+        return cmd
+
+    def _screen_cmd(self):
+        cmd = [SCREEN]
+        if self.screen_audio_var.get():
+            cmd.append("--audio")
+        if self.screen_auto_var.get():
+            cmd.append("--auto-quality")
+        if self.screen_low_latency_var.get():
+            cmd.append("--low-latency")
+        try:
+            fps = int(self.screen_fps_var.get().strip())
+            bitrate = int(self.screen_bitrate_var.get().strip())
+            audio_delay = int(self.screen_audio_delay_var.get().strip())
+        except ValueError:
+            messagebox.showerror(APP_TITLE,
+                                 "Frame rate, bitrate, and audio delay must be numbers.",
+                                 parent=self.root)
+            return None
+        if fps > 0:
+            cmd += ["--fps", str(fps)]
+        if bitrate > 0:
+            cmd += ["--bitrate", str(bitrate)]
+        if audio_delay > 0:
+            cmd += ["--audio-delay", str(audio_delay)]
+        if self.screen_hw_var.get():
+            cmd.append("--hw")
+        else:
+            cmd.append("--no-hw")
+        if self.screen_mode.get() == "region":
+            region = self.region_var.get().strip()
+            parts = region.split(",")
+            try:
+                if len(parts) != 4:
+                    raise ValueError
+                [int(p) for p in parts]
+            except ValueError:
+                messagebox.showerror(
+                    APP_TITLE,
+                    "Region must be X,Y,W,H with 4 numbers, for example "
+                    "0,0,1280,720.",
+                    parent=self.root,
+                )
+                return None
+            cmd += ["--region", region]
+        return cmd
+
+    def _virtual_cmd(self):
+        size = self.vsize_var.get().strip().lower()
+        parts = size.split("x")
+        try:
+            if len(parts) != 2:
+                raise ValueError
+            w, h = int(parts[0]), int(parts[1])
+            if w < 320 or h < 200:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror(APP_TITLE,
+                                 "Virtual screen size must be WxH, for example 1280x720.",
+                                 parent=self.root)
+            return None
+        cmd = [VIRTUAL, "--size", size]
+        app = self.app_var.get().strip()
+        if app:
+            cmd += ["--app", app]
+        arg = self.app_arg_var.get().strip()
+        if arg:
+            cmd += ["--arg", arg]
+        if not self.virtual_audio_var.get():
+            cmd.append("--no-audio")
+        if self.normal_profile_var.get():
+            cmd.append("--normal-profile")
+        if self.virtual_auto_var.get():
+            cmd.append("--auto-quality")
+        if self.virtual_low_latency_var.get():
+            cmd.append("--low-latency")
+        try:
+            fps = int(self.virtual_fps_var.get().strip())
+            bitrate = int(self.virtual_bitrate_var.get().strip())
+            audio_delay = int(self.virtual_audio_delay_var.get().strip())
+        except ValueError:
+            messagebox.showerror(APP_TITLE,
+                                 "Frame rate, bitrate, and audio delay must be numbers.",
+                                 parent=self.root)
+            return None
+        if fps > 0:
+            cmd += ["--fps", str(fps)]
+        if bitrate > 0:
+            cmd += ["--bitrate", str(bitrate)]
+        if audio_delay > 0:
+            cmd += ["--audio-delay", str(audio_delay)]
+        if self.virtual_hw_var.get():
+            cmd.append("--hw")
+        else:
+            cmd.append("--no-hw")
+        return cmd
+
+    def build_command(self):
+        idx = self.notebook.index(self.notebook.select())
+        if idx == 0:
+            cmd = self._file_cmd()
+        elif idx == 1:
+            cmd = self._window_cmd()
+        elif idx == 2:
+            cmd = self._screen_cmd()
+        else:
+            cmd = self._virtual_cmd()
+        if cmd and self.profile_var.get().strip():
+            cmd = cmd + ["--profile", self.profile_var.get().strip()]
+        return cmd
+
+    def refresh_profiles(self):
+        try:
+            mod = load_cast_helpers()
+            names = mod.cast_config.list_profiles() if mod.cast_config else []
+        except Exception:
+            names = []
+        self.profile_combo.config(values=names)
+
+    def save_profile(self):
+        cmd = self.build_command()
+        if not cmd:
+            return
+        name = simpledialog.askstring("Save profile", "Profile name:",
+                                      parent=self.root)
+        if not name:
+            return
+        name = name.strip()
+        if not name:
+            return
+        cmd = list(cmd) + ["--save-profile", name]
+        self.append_log("> " + " ".join(cmd))
+        threading.Thread(target=self._save_profile, args=(cmd,), daemon=True).start()
+
+    def _save_profile(self, cmd):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            msg = (r.stdout + r.stderr).strip() or "Profile saved."
+            self.q.put(("log", msg))
+        except Exception as e:
+            self.q.put(("log", f"Profile save error: {e}"))
+        self.root.after(0, self.refresh_profiles)
+
+    def start_cast(self):
+        if self.proc is not None and self.proc.poll() is None:
+            self.set_status("A cast is already running.")
+            return
+        cmd = self.build_command()
+        if not cmd:
+            return
+        self.append_log("> " + " ".join(cmd))
+        self.set_status("Starting...")
+        self.cast_btn.config(state="disabled")
+        self.stop_btn.config(state="normal")
+        self.restart_btn.config(state="normal")
+        self.set_status("Casting...")
+        try:
+            self.proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, bufsize=1, start_new_session=True,
+            )
+        except OSError as e:
+            self.proc = None
+            self.cast_btn.config(state="normal")
+            self.stop_btn.config(state="disabled")
+            self.restart_btn.config(state="disabled")
+            self.set_status("Could not start.")
+            self.append_log(f"Error: {e}")
+            messagebox.showerror(APP_TITLE, f"Could not start:\n{e}", parent=self.root)
+            return
+        self.reader = threading.Thread(target=self._read_output,
+                                       args=(self.proc,), daemon=True)
+        self.reader.start()
+        self.save_settings()
+
+    def _read_output(self, proc):
+        try:
+            for line in proc.stdout:
+                self.q.put(("log", line.rstrip("\n")))
+        except Exception as e:
+            self.q.put(("log", f"Read error: {e}"))
+
+    def stop_cast(self):
+        proc = self.proc
+        if proc is None or proc.poll() is not None:
+            return
+        self.set_status("Stopping...")
+        self.stop_btn.config(state="disabled")
+        self.restart_btn.config(state="disabled")
+        try:
+            proc.send_signal(signal.SIGINT)
+        except OSError:
+            pass
+
+    def _poll(self):
+        try:
+            while True:
+                kind, data = self.q.get_nowait()
+                if kind == "log":
+                    self.append_log(data)
+                elif kind == "windows":
+                    self._set_windows(data)
+                elif kind == "windows_error":
+                    self.window_combo.set("")
+                    self.refresh_btn.config(state="normal")
+                    self.append_log(f"Window list error: {data}")
+                elif kind == "apps":
+                    self._set_apps(data)
+                elif kind == "tv":
+                    self.tv_var.set(data)
+        except queue.Empty:
+            pass
+        self._check_process()
+        self.root.after(80, self._poll)
+
+    def _check_process(self):
+        if self.proc is None or self.proc.poll() is None:
+            return
+        if self.reader:
+            self.reader.join(timeout=0.3)
+        rc = self.proc.returncode
+        self.proc = None
+        self.reader = None
+        self.cast_btn.config(state="normal")
+        self.stop_btn.config(state="disabled")
+        self.restart_btn.config(state="disabled")
+        self.set_status("Stopped." if rc == 0 else f"Stopped (code {rc}).")
+        if self.restart_pending:
+            self.restart_pending = False
+            self.root.after(300, self.start_cast)
+
+    def restart_cast(self):
+        if self.proc is not None and self.proc.poll() is None:
+            self.restart_pending = True
+            self.stop_cast()
+        else:
+            self.start_cast()
+
+    def _settings_path(self):
+        os.makedirs(os.path.dirname(SETTINGS_FILE), exist_ok=True)
+        return SETTINGS_FILE
+
+    def save_settings(self):
+        data = {}
+        for name in self._setting_vars:
+            var = getattr(self, name, None)
+            if var is None:
+                continue
+            try:
+                data[name] = var.get()
+            except Exception:
+                pass
+        try:
+            data["_tab"] = self.notebook.index(self.notebook.select())
+        except Exception:
+            pass
+        try:
+            with open(self._settings_path(), "w") as f:
+                json.dump(data, f, indent=2)
+        except Exception:
+            pass
+
+    def load_settings(self):
+        path = self._settings_path()
+        if not os.path.exists(path):
+            return
+        try:
+            with open(path) as f:
+                data = json.load(f)
+        except Exception:
+            return
+        for name, val in data.items():
+            if name in ("_tab",):
+                continue
+            var = getattr(self, name, None)
+            if var is None:
+                continue
+            try:
+                if isinstance(var, tk.BooleanVar):
+                    var.set(bool(val))
+                else:
+                    var.set(val)
+            except Exception:
+                pass
+        if "_tab" in data:
+            try:
+                self.notebook.select(int(data["_tab"]))
+            except Exception:
+                pass
+
+    def on_close(self):
+        proc = self.proc
+        if proc is not None and proc.poll() is None:
+            self.stop_cast()
+            try:
+                proc.wait(timeout=6)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        self.save_settings()
+        self.root.destroy()
+
+
+def main():
+    if (not os.path.exists(CAST) or not os.path.exists(SCREEN)
+            or not os.path.exists(VIRTUAL)):
+        raise SystemExit("dlna-ui needs dlna-cast, dlna-screen and dlna-virtual in the same folder.")
+    root = tk.Tk()
+    CastUI(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

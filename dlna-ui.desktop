@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Cast to TV (DLNA)
+Comment=Cast files, windows, screen, or an app on a virtual screen to the TV
+Exec=dlna-ui
+Terminal=false
+Icon=video-display
+Categories=AudioVideo;Network;
+StartupNotify=true
