@@ -53,6 +53,18 @@ To use this project on a Wayland desktop, log out and choose an X11 session
 Full Wayland support would need a rewrite of screen capture using PipeWire and
 the xdg-desktop-portal. That is a large change and is not done yet.
 
+## Wayland support plan
+
+Wayland is not supported today. A future version may support it in stages:
+
+1. Detect the session type and print a clear message.
+2. Keep X11 tools working under XWayland for X apps.
+3. Replace `x11grab` screen capture with PipeWire and xdg-desktop-portal.
+4. Replace window listing and control (`xdotool`, `wmctrl`) with portal APIs.
+5. Test on GNOME, KDE, and wlroots-based compositors.
+
+This is a large change. Contributions are welcome.
+
 ## Requirements
 
 Python 3.9 or newer. No Python packages are needed (standard library only).
