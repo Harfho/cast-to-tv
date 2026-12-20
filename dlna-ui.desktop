@@ -5,6 +5,6 @@ Name=Cast to TV (DLNA)
 Comment=Cast files, windows, screen, or an app on a virtual screen to the TV
 Exec=dlna-ui
 Terminal=false
-Icon=video-display
+Icon=cast-to-tv
 Categories=AudioVideo;Network;
 StartupNotify=true

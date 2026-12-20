@@ -17,6 +17,11 @@ SCREEN = os.path.join(HERE, "dlna-screen")
 VIRTUAL = os.path.join(HERE, "dlna-virtual")
 APP_TITLE = "Cast to TV"
 SETTINGS_FILE = os.path.expanduser("~/.config/cast-to-tv/ui.json")
+ICON_PATHS = [
+    os.path.join(HERE, "..", "assets", "cast-to-tv-256.png"),
+    os.path.expanduser("~/.local/share/icons/hicolor/256x256/apps/cast-to-tv.png"),
+    os.path.expanduser("~/.local/share/pixmaps/cast-to-tv.png"),
+]
 
 _cast_mod = None
 
@@ -757,6 +762,13 @@ def main():
             or not os.path.exists(VIRTUAL)):
         raise SystemExit("dlna-ui needs dlna-cast, dlna-screen and dlna-virtual in the same folder.")
     root = tk.Tk()
+    for icon_path in ICON_PATHS:
+        if os.path.exists(icon_path):
+            try:
+                root.iconphoto(True, tk.PhotoImage(file=icon_path))
+                break
+            except tk.TclError:
+                pass
     CastUI(root)
     root.mainloop()
 

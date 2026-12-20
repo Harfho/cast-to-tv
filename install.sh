@@ -23,6 +23,21 @@ mkdir -p "$BIN_DIR"
 cp "$SCRIPT_DIR"/bin/* "$BIN_DIR"/
 chmod +x "$BIN_DIR"/dlna-* "$BIN_DIR"/vlc-cast* "$BIN_DIR"/dlna-diagnose
 
+# install app icons
+ICON_SRC="$SCRIPT_DIR/assets"
+if [ -d "$ICON_SRC" ]; then
+    for s in 32 48 64 128 256; do
+        d="$HOME/.local/share/icons/hicolor/${s}x${s}/apps"
+        mkdir -p "$d"
+        cp "$ICON_SRC/cast-to-tv-${s}.png" "$d/cast-to-tv.png"
+    done
+    mkdir -p "$HOME/.local/share/pixmaps"
+    cp "$ICON_SRC/cast-to-tv-256.png" "$HOME/.local/share/pixmaps/cast-to-tv.png"
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true
+    fi
+fi
+
 # desktop entry (optional)
 APPS_DIR="$HOME/.local/share/applications"
 mkdir -p "$APPS_DIR"
